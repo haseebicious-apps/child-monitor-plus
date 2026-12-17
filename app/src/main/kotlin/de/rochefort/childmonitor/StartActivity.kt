@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.util.Log
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -62,6 +63,16 @@ class StartActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.useParentDevice).setOnClickListener {
             launchParentModeWithPermissions()
+        }
+
+        val checkUpdatesButton = findViewById<Button>(R.id.checkUpdatesButton)
+        if (AppUpdater.isSupported) {
+            checkUpdatesButton.visibility = View.VISIBLE
+            checkUpdatesButton.setOnClickListener {
+                AppUpdater.checkForUpdates(this)
+            }
+        } else {
+            checkUpdatesButton.visibility = View.GONE
         }
 
         findViewById<Button>(R.id.aboutButton).setOnClickListener {

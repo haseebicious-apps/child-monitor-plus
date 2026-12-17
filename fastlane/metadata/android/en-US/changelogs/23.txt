@@ -1,0 +1,1 @@
+- Added github and fdroid build flavors (GitHub releases include an optional manual Check for Updates button; F-Droid builds exclude updater code and install permissions)

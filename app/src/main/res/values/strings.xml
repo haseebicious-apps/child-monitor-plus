@@ -41,7 +41,7 @@
     <string name="save">Save</string>
     <string name="cancel">Cancel</string>
     <string name="aboutAndLicense">About &amp; License (GPLv3)</string>
-    <string name="aboutMessage">Child Monitor (v2.0)\n\nAn open-source local Wi-Fi baby monitor with multi-parent listening, 4-digit PIN pairing, and overnight reliability.\n\nLicensed under the GNU General Public License v3 (GPLv3). Modified fork based on Child Monitor by Enguerrand de Rochefort and Protect Baby Monitor by Branden Archer. G.711 μ-law codec from AOSP (Apache 2.0).\n\nThis program comes with ABSOLUTELY NO WARRANTY.</string>
+    <string name="aboutMessage">Child Monitor Plus\n\nAn open-source local Wi-Fi baby monitor with multi-parent listening, parent-to-parent walkie-talkie and call, 4-digit PIN pairing, and overnight reliability.\n\nLicensed under the GNU General Public License v3 (GPLv3). Modified fork based on Child Monitor by Enguerrand de Rochefort and Protect Baby Monitor by Branden Archer. G.711 μ-law codec from AOSP (Apache 2.0).\n\nThis program comes with ABSOLUTELY NO WARRANTY.</string>
     <string name="ok">OK</string>
 
     <!-- Child Monitor Screen -->
@@ -134,4 +134,20 @@
     <string name="micPermissionForIntercom">Grant microphone permission to use Walkie-Talkie and Parent Call.</string>
     <string name="callDeclined">%1$s declined the call</string>
     <string name="callEnded">Call ended</string>
+
+    <!-- In-app updater (GitHub flavor only) -->
+    <string name="checkForUpdates">Check for Updates</string>
+    <string name="checkingForUpdates">Checking for updates…</string>
+    <string name="alreadyUpToDate">You are on the latest version (v%1$s)</string>
+    <string name="updateCheckFailed">Could not check for updates. Check your internet connection.</string>
+    <string name="updateAvailableTitle">Update Available</string>
+    <string name="updateAvailableSummary">A newer version is available: v%1$s → v%2$s</string>
+    <string name="downloadAndInstall">Download &amp; Install</string>
+    <string name="openInBrowser">Open Release</string>
+    <string name="later">Later</string>
+    <string name="downloadingUpdate">Downloading v%1$s…</string>
+    <string name="updateDownloadFailed">Update download failed. Try again or download from GitHub Releases.</string>
+    <string name="installPermissionTitle">Allow App Installs</string>
+    <string name="installPermissionMessage">Allow Child Monitor Plus to install updates in Android settings, then tap Download &amp; Install again.</string>
+    <string name="openSettings">Open Settings</string>
 </resources>

@@ -17,11 +17,16 @@ This project is a modified fork of [Child Monitor](https://github.com/rochefort/
 
 ## Installation
 
-1. **Direct download:** Download the latest `child-monitor-plus-v*.apk` from the [GitHub Releases](https://github.com/haseebicious-apps/child-monitor-plus/releases) page and install it on your devices.
+1. **Direct download:** Download the latest `child-monitor-plus-v*.apk` from the [GitHub Releases](https://github.com/haseebicious-apps/child-monitor-plus/releases) page and install it on your devices. GitHub builds include a manual **Check for Updates** button on the home screen so you can install newer releases in one tap.
 2. **Automatic updates with Obtainium:** Add this repository URL in [Obtainium](https://github.com/ImranR98/Obtainium):
    ```text
    https://github.com/haseebicious-apps/child-monitor-plus
    ```
+
+## Build Flavors
+
+- `github`: Published on GitHub Releases; includes a manual **Check for Updates** button.
+- `fdroid`: Built for F-Droid; excludes all update-checking code and `REQUEST_INSTALL_PACKAGES` so F-Droid handles updates and the app makes zero external internet requests.
 
 ## Running Over a VPN
 
