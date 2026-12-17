@@ -1,0 +1,22 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Keystores & secrets (NEVER commit!)
+*.jks
+*.keystore
+keystore.properties
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+.trashed-*

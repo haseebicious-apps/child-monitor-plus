@@ -1,0 +1,952 @@
+/*
+ * This file is part of Child Monitor (v2.0 fork).
+ * Modified 2026: Rebuilt for multi-parent simultaneous streaming, 4-digit PIN
+ * authentication with trusted-device tokens, brute-force rate limiting,
+ * UDP + mDNS discovery, WakeLock/WifiLock/MulticastLock, and clean audio lifecycle.
+ *
+ * Child Monitor is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Child Monitor is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Child Monitor. If not, see <http://www.gnu.org/licenses/>.
+ */
+package de.rochefort.childmonitor
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.BindException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MonitorService : Service() {
+
+    data class MonitorState(
+        val isRunning: Boolean,
+        val deviceName: String,
+        val port: Int,
+        val addresses: List<NetworkUtils.LocalAddress>,
+        val activeListeners: List<Protocol.ListenerInfo>,
+        val pinEnabled: Boolean,
+        val trustedParents: List<TrustedParent>,
+        val errorMessage: String? = null
+    )
+
+    private val binder: IBinder = MonitorBinder()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var prefs: DevicePrefs
+    private lateinit var notificationManager: NotificationManager
+    private lateinit var nsdManager: NsdManager
+    private lateinit var connectivityManager: ConnectivityManager
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val serviceRunning = AtomicBoolean(false)
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+    @Volatile
+    private var boundPort: Int = Protocol.DEFAULT_STREAM_PORT
+    @Volatile
+    private var lastError: String? = null
+
+    private var acceptThread: Thread? = null
+    private var udpResponder: UdpBeaconResponder? = null
+    private var registrationListener: NsdManager.RegistrationListener? = null
+    private var mdnsRetryCount = 0
+
+    private val activeClients = ConcurrentHashMap<String, ClientSession>()
+    private val audioLock = Any()
+    private val audioRunning = AtomicBoolean(false)
+    private var audioThread: Thread? = null
+
+    // Simple brute-force rate limiter for 4-digit PIN: key -> (failedCount, lockoutUntilMs)
+    private val failedAttempts = ConcurrentHashMap<String, Pair<Int, Long>>()
+
+    var onStateChanged: ((MonitorState) -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null) {
+                emitState()
+            }
+        }
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = DevicePrefs(this)
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            Log.i(TAG, "Stop action received from notification")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notification = buildNotification()
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+
+        if (serviceRunning.compareAndSet(false, true)) {
+            acquireLocks()
+            registerNetworkCallback()
+            startServerLoop()
+        }
+        emitState()
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        Log.i(TAG, "MonitorService stopping")
+        serviceRunning.set(false)
+        mainHandler.removeCallbacksAndMessages(null)
+
+        unregisterNetworkCallback()
+        stopUdpResponder()
+        unregisterMdnsService()
+
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        acceptThread?.interrupt()
+        acceptThread = null
+
+        for (client in activeClients.values.toList()) {
+            client.close()
+        }
+        activeClients.clear()
+        stopAudioCapture()
+        releaseLocks()
+
+        notificationManager.cancel(NOTIFICATION_ID)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
+    fun getCurrentState(): MonitorState {
+        return MonitorState(
+            isRunning = serviceRunning.get(),
+            deviceName = prefs.deviceName,
+            port = boundPort,
+            addresses = NetworkUtils.getLocalAddresses(),
+            activeListeners = getListenerInfoList(),
+            pinEnabled = prefs.isPinEnabled(),
+            trustedParents = prefs.getTrustedParents(),
+            errorMessage = lastError
+        )
+    }
+
+    /**
+     * Called by MonitorActivity whenever PIN, device name, or trusted device list changes.
+     */
+    fun onSettingsChanged(revokedClientId: String? = null, revokeAll: Boolean = false) {
+        if (revokeAll) {
+            for (client in activeClients.values.toList()) {
+                client.close()
+            }
+        } else if (!revokedClientId.isNullOrBlank()) {
+            activeClients[revokedClientId]?.close()
+        }
+        if (serviceRunning.get()) {
+            udpResponder?.broadcastNow()
+            reregisterMdnsService()
+        }
+        updateNotification()
+        emitState()
+    }
+
+    private fun emitState() {
+        val state = getCurrentState()
+        mainHandler.post {
+            onStateChanged?.invoke(state)
+        }
+    }
+
+    private fun getListenerInfoList(): List<Protocol.ListenerInfo> {
+        return activeClients.values
+            .map { Protocol.ListenerInfo(it.clientId, it.deviceName) }
+            .sortedBy { it.name.lowercase() }
+    }
+
+    // --- Power / Wi-Fi / Multicast Locks ---
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ChildMonitor:MonitorWakeLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to acquire WakeLock", e)
+        }
+
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(wifiMode, "ChildMonitor:MonitorWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            multicastLock = wm.createMulticastLock("ChildMonitor:MonitorMulticastLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to acquire WifiLock/MulticastLock", e)
+        }
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { multicastLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        wakeLock = null
+        wifiLock = null
+        multicastLock = null
+    }
+
+    // --- Network Change Monitoring ---
+
+    private fun registerNetworkCallback() {
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    Log.i(TAG, "Network available, refreshing discovery")
+                    mainHandler.postDelayed({
+                        if (serviceRunning.get()) {
+                            udpResponder?.broadcastNow()
+                            reregisterMdnsService()
+                            emitState()
+                        }
+                    }, 800)
+                }
+
+                override fun onLost(network: Network) {
+                    Log.i(TAG, "Network lost")
+                    emitState()
+                }
+            }
+            networkCallback = cb
+            connectivityManager.registerNetworkCallback(request, cb)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not register NetworkCallback", e)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        networkCallback?.let {
+            try {
+                connectivityManager.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+    }
+
+    // --- TCP Server & Discovery ---
+
+    private fun startServerLoop() {
+        acceptThread = Thread({
+            while (serviceRunning.get()) {
+                val sock = openServerSocket()
+                if (sock == null) {
+                    lastError = "Unable to bind listening port"
+                    emitState()
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+
+                serverSocket = sock
+                boundPort = sock.localPort
+                lastError = null
+                Log.i(TAG, "Child Monitor server listening on port $boundPort")
+
+                startUdpResponder()
+                registerMdnsService(boundPort)
+                updateNotification()
+                emitState()
+
+                try {
+                    while (serviceRunning.get() && !sock.isClosed) {
+                        val clientSocket = sock.accept()
+                        if (!serviceRunning.get()) {
+                            try { clientSocket.close() } catch (_: Exception) {}
+                            break
+                        }
+                        if (activeClients.size >= MAX_CLIENTS) {
+                            Log.w(TAG, "Max clients ($MAX_CLIENTS) reached; rejecting connection")
+                            try { clientSocket.close() } catch (_: Exception) {}
+                            continue
+                        }
+                        Thread({
+                            handleIncomingSocket(clientSocket)
+                        }, "ClientHandshake").apply {
+                            isDaemon = true
+                            start()
+                        }
+                    }
+                } catch (e: SocketException) {
+                    if (serviceRunning.get()) {
+                        Log.w(TAG, "ServerSocket closed unexpectedly", e)
+                    }
+                } catch (e: Exception) {
+                    if (serviceRunning.get()) {
+                        Log.e(TAG, "Server accept loop error", e)
+                    }
+                } finally {
+                    try { sock.close() } catch (_: Exception) {}
+                    serverSocket = null
+                }
+
+                if (serviceRunning.get()) {
+                    try {
+                        Thread.sleep(1000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }, "MonitorAcceptThread").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun openServerSocket(): ServerSocket? {
+        for (port in Protocol.DEFAULT_STREAM_PORT..(Protocol.DEFAULT_STREAM_PORT + 10)) {
+            try {
+                return ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
+            } catch (e: BindException) {
+                Log.w(TAG, "Port $port busy, trying next")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to open ServerSocket on port $port", e)
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun startUdpResponder() {
+        stopUdpResponder()
+        val responder = UdpBeaconResponder {
+            UdpBeaconResponder.BeaconInfo(
+                childId = prefs.deviceId,
+                name = prefs.deviceName,
+                port = boundPort,
+                pinRequired = prefs.isPinEnabled(),
+                listenersCount = activeClients.size
+            )
+        }
+        udpResponder = responder
+        responder.start()
+    }
+
+    private fun stopUdpResponder() {
+        udpResponder?.stop()
+        udpResponder = null
+    }
+
+    private fun reregisterMdnsService() {
+        unregisterMdnsService()
+        mainHandler.postDelayed({
+            if (serviceRunning.get()) {
+                registerMdnsService(boundPort)
+            }
+        }, 300)
+    }
+
+    private fun registerMdnsService(port: Int) {
+        unregisterMdnsService()
+        val serviceInfo = NsdServiceInfo().apply {
+            serviceName = "ChildMonitor on ${prefs.deviceName}"
+            serviceType = Protocol.MDNS_SERVICE_TYPE
+            this.port = port
+            setAttribute("v", "2")
+            setAttribute("id", prefs.deviceId)
+            setAttribute("name", prefs.deviceName)
+            setAttribute("pin", if (prefs.isPinEnabled()) "1" else "0")
+            setAttribute("n", activeClients.size.toString())
+        }
+
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
+                mdnsRetryCount = 0
+                Log.i(TAG, "mDNS registered as ${nsdServiceInfo.serviceName} on port $port")
+                emitState()
+            }
+
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                Log.e(TAG, "mDNS registration failed: $errorCode")
+                registrationListener = null
+                if (serviceRunning.get() && mdnsRetryCount < 5) {
+                    mdnsRetryCount++
+                    val delay = 2000L * mdnsRetryCount
+                    mainHandler.postDelayed({
+                        if (serviceRunning.get()) {
+                            registerMdnsService(boundPort)
+                        }
+                    }, delay)
+                }
+            }
+
+            override fun onServiceUnregistered(arg0: NsdServiceInfo) {
+                Log.i(TAG, "mDNS service unregistered")
+            }
+
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                Log.w(TAG, "mDNS unregistration failed: $errorCode")
+            }
+        }
+        registrationListener = listener
+        try {
+            nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to register mDNS service", e)
+            registrationListener = null
+        }
+    }
+
+    private fun unregisterMdnsService() {
+        registrationListener?.let { listener ->
+            registrationListener = null
+            try {
+                nsdManager.unregisterService(listener)
+            } catch (e: Exception) {
+                Log.d(TAG, "unregisterService ignored: ${e.message}")
+            }
+        }
+    }
+
+    // --- Client Handshake & Session Management ---
+
+    private fun handleIncomingSocket(socket: Socket) {
+        val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
+        try {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
+            val output = BufferedOutputStream(socket.getOutputStream())
+
+            // 1. Send magic header + SERVER_HELLO
+            Protocol.writeMagicHeader(output)
+            val nonce = Protocol.generateRandomHex(32)
+            val pin = prefs.childPin
+            val hello = Protocol.ServerHello(
+                childId = prefs.deviceId,
+                childName = prefs.deviceName,
+                pinRequired = pin != null,
+                nonce = nonce,
+                sampleRate = AudioCodecDefines.FREQUENCY
+            )
+            Protocol.writeFrame(output, Protocol.FRAME_SERVER_HELLO, hello.toJsonBytes())
+
+            // 2. Read CLIENT_AUTH
+            val frame = Protocol.readFrame(input)
+            if (frame == null || frame.type != Protocol.FRAME_CLIENT_AUTH) {
+                Log.w(TAG, "Expected CLIENT_AUTH from $remoteIp, closing")
+                socket.close()
+                return
+            }
+
+            val auth = Protocol.ClientAuth.fromJsonBytes(frame.payload)
+            val clientId = auth.clientId.ifBlank { "anon-$remoteIp-${System.nanoTime()}" }
+            val deviceName = auth.deviceName.ifBlank { "Parent Device" }
+
+            // 3. Verify PIN / Trusted Token
+            val rateKey = "$remoteIp:$clientId"
+            var issuedToken: String? = null
+
+            if (pin != null) {
+                val trusted = prefs.verifyTrustedParent(clientId, auth.authToken, deviceName)
+                if (trusted != null) {
+                    failedAttempts.remove(rateKey)
+                    Log.i(TAG, "Trusted parent '$deviceName' ($clientId) authenticated via token")
+                } else if (!auth.pinProof.isNullOrBlank()) {
+                    val lockoutRemaining = checkRateLimitSeconds(rateKey)
+                    if (lockoutRemaining > 0) {
+                        val res = Protocol.AuthResult(
+                            status = Protocol.STATUS_RATE_LIMITED,
+                            retryAfterSec = lockoutRemaining
+                        )
+                        Protocol.writeFrame(output, Protocol.FRAME_AUTH_RESULT, res.toJsonBytes())
+                        socket.close()
+                        return
+                    }
+                    val expectedProof = Protocol.computePinProof(pin, nonce)
+                    if (Protocol.constantTimeEquals(auth.pinProof, expectedProof)) {
+                        failedAttempts.remove(rateKey)
+                        issuedToken = Protocol.generateRandomHex(32)
+                        prefs.addOrUpdateTrustedParent(clientId, deviceName, issuedToken)
+                        Log.i(TAG, "Parent '$deviceName' ($clientId) paired via PIN and added to trusted devices")
+                    } else {
+                        val lockedFor = recordFailedPin(rateKey)
+                        val res = if (lockedFor > 0) {
+                            Protocol.AuthResult(Protocol.STATUS_RATE_LIMITED, retryAfterSec = lockedFor)
+                        } else {
+                            Protocol.AuthResult(Protocol.STATUS_INVALID_PIN)
+                        }
+                        Protocol.writeFrame(output, Protocol.FRAME_AUTH_RESULT, res.toJsonBytes())
+                        socket.close()
+                        return
+                    }
+                } else {
+                    val res = Protocol.AuthResult(Protocol.STATUS_PIN_REQUIRED)
+                    Protocol.writeFrame(output, Protocol.FRAME_AUTH_RESULT, res.toJsonBytes())
+                    socket.close()
+                    return
+                }
+            }
+
+            // 4. Send AUTH_RESULT OK
+            val okResult = Protocol.AuthResult(
+                status = Protocol.STATUS_OK,
+                authToken = issuedToken
+            )
+            Protocol.writeFrame(output, Protocol.FRAME_AUTH_RESULT, okResult.toJsonBytes())
+
+            // 5. Promote to active streaming session
+            socket.soTimeout = CLIENT_READ_TIMEOUT_MS
+            val session = ClientSession(clientId, deviceName, socket, input, output)
+            val previous = activeClients.put(clientId, session)
+            previous?.close(skipCleanupBroadcast = true)
+
+            onClientListChanged()
+            ensureAudioCaptureRunning()
+            session.startAndRun()
+        } catch (e: Exception) {
+            Log.w(TAG, "Handshake/session error for $remoteIp: ${e.message}")
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun checkRateLimitSeconds(key: String): Int {
+        val entry = failedAttempts[key] ?: return 0
+        val now = System.currentTimeMillis()
+        if (entry.second > now) {
+            return ((entry.second - now + 999) / 1000).toInt().coerceAtLeast(1)
+        }
+        return 0
+    }
+
+    private fun recordFailedPin(key: String): Int {
+        val now = System.currentTimeMillis()
+        val prev = failedAttempts[key]
+        val prevCount = if (prev != null && prev.second <= now) prev.first else 0
+        val nextCount = prevCount + 1
+        return if (nextCount >= MAX_PIN_ATTEMPTS) {
+            failedAttempts[key] = 0 to (now + PIN_LOCKOUT_MS)
+            (PIN_LOCKOUT_MS / 1000).toInt()
+        } else {
+            failedAttempts[key] = nextCount to 0L
+            0
+        }
+    }
+
+    private fun onClientListChanged() {
+        val listeners = getListenerInfoList()
+        val updateFrame = Protocol.Frame(
+            Protocol.FRAME_LISTENERS_UPDATE,
+            Protocol.encodeListenersUpdate(listeners)
+        )
+        for (client in activeClients.values) {
+            client.enqueueControl(updateFrame)
+        }
+        if (activeClients.isEmpty()) {
+            stopAudioCapture()
+        }
+        udpResponder?.broadcastNow()
+        updateNotification()
+        emitState()
+    }
+
+    // --- Shared Audio Capture & Fan-out ---
+
+    private fun ensureAudioCaptureRunning() {
+        synchronized(audioLock) {
+            if (audioRunning.get() || activeClients.isEmpty() || !serviceRunning.get()) return
+            audioRunning.set(true)
+            audioThread = Thread({
+                runAudioCaptureLoop()
+            }, "MonitorAudioCapture").apply {
+                priority = Thread.MAX_PRIORITY
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun stopAudioCapture() {
+        synchronized(audioLock) {
+            audioRunning.set(false)
+            audioThread?.interrupt()
+            audioThread = null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runAudioCaptureLoop() {
+        val frequency = AudioCodecDefines.FREQUENCY
+        val channelConfig = AudioCodecDefines.CHANNEL_CONFIGURATION_IN
+        val encoding = AudioCodecDefines.ENCODING
+        val minBuf = AudioRecord.getMinBufferSize(frequency, channelConfig, encoding)
+        if (minBuf <= 0) {
+            Log.e(TAG, "Invalid AudioRecord minBufferSize: $minBuf")
+            audioRunning.set(false)
+            return
+        }
+
+        // Read in ~40ms chunks (320 samples at 8kHz), keeping native buffer at least 2x minBuf
+        val recordBufBytes = (minBuf * 2).coerceAtLeast(1280)
+        val chunkSamples = 320
+
+        val audioRecord = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                frequency,
+                channelConfig,
+                encoding,
+                recordBufBytes
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create AudioRecord", e)
+            audioRunning.set(false)
+            return
+        }
+
+        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            Log.e(TAG, "AudioRecord failed to initialize")
+            try { audioRecord.release() } catch (_: Exception) {}
+            audioRunning.set(false)
+            return
+        }
+
+        val pcmBuffer = ShortArray(chunkSamples)
+        val ulawBuffer = ByteArray(chunkSamples)
+
+        try {
+            audioRecord.startRecording()
+            Log.i(TAG, "Audio capture started (${activeClients.size} listener(s))")
+            while (audioRunning.get() && serviceRunning.get() && activeClients.isNotEmpty()) {
+                val read = audioRecord.read(pcmBuffer, 0, chunkSamples)
+                if (read > 0) {
+                    val encoded = AudioCodecDefines.CODEC.encode(pcmBuffer, read, ulawBuffer, 0)
+                    if (encoded > 0) {
+                        val payload = ulawBuffer.copyOf(encoded)
+                        val frame = Protocol.Frame(Protocol.FRAME_AUDIO, payload)
+                        for (client in activeClients.values) {
+                            client.enqueueAudio(frame)
+                        }
+                    }
+                } else if (read < 0) {
+                    Log.e(TAG, "AudioRecord.read returned error: $read")
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Audio capture loop error", e)
+        } finally {
+            try { audioRecord.stop() } catch (_: Exception) {}
+            try { audioRecord.release() } catch (_: Exception) {}
+            audioRunning.set(false)
+            Log.i(TAG, "Audio capture stopped and released")
+        }
+    }
+
+    // --- Inner ClientSession ---
+
+    private inner class ClientSession(
+        val clientId: String,
+        val deviceName: String,
+        private val socket: Socket,
+        private val input: DataInputStream,
+        private val output: BufferedOutputStream
+    ) {
+        private val closed = AtomicBoolean(false)
+        private val queue = ArrayBlockingQueue<Protocol.Frame>(AUDIO_QUEUE_CAPACITY)
+        private var writerThread: Thread? = null
+
+        fun enqueueAudio(frame: Protocol.Frame) {
+            if (closed.get()) return
+            if (!queue.offer(frame)) {
+                // Slow client: drop oldest queued frame to keep latency low without blocking other parents
+                queue.poll()
+                queue.offer(frame)
+            }
+        }
+
+        fun enqueueControl(frame: Protocol.Frame) {
+            if (closed.get()) return
+            while (!queue.offer(frame)) {
+                if (queue.poll() == null) break
+            }
+        }
+
+        fun startAndRun() {
+            val wt = Thread({
+                try {
+                    while (!closed.get() && serviceRunning.get()) {
+                        val frame = queue.poll(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                        if (frame != null) {
+                            Protocol.writeFrame(output, frame.type, frame.payload)
+                        } else {
+                            Protocol.writeFrame(output, Protocol.FRAME_PING, Protocol.EMPTY_PAYLOAD)
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (!closed.get()) {
+                        Log.i(TAG, "Client '$deviceName' write failed: ${e.message}")
+                    }
+                    close()
+                }
+            }, "ClientWriter-$deviceName")
+            wt.isDaemon = true
+            writerThread = wt
+            wt.start()
+
+            // Current thread becomes reader thread to process PING/PONG, intercom relay, and detect disconnects
+            try {
+                while (!closed.get() && serviceRunning.get()) {
+                    val incoming = Protocol.readFrame(input) ?: break
+                    when (incoming.type) {
+                        Protocol.FRAME_PING -> {
+                            enqueueControl(Protocol.Frame(Protocol.FRAME_PONG, Protocol.EMPTY_PAYLOAD))
+                        }
+
+                        Protocol.FRAME_INTERCOM_AUDIO -> {
+                            relayIntercomAudio(clientId, incoming.payload)
+                        }
+
+                        Protocol.FRAME_INTERCOM_STATE -> {
+                            relayIntercomState(clientId, deviceName, incoming.payload)
+                        }
+
+                        Protocol.FRAME_CALL_SIGNAL -> {
+                            relayCallSignal(clientId, deviceName, incoming.payload)
+                        }
+                    }
+                }
+            } catch (_: SocketTimeoutException) {
+                Log.i(TAG, "Client '$deviceName' timed out (no keepalive)")
+            } catch (e: IOException) {
+                if (!closed.get()) {
+                    Log.i(TAG, "Client '$deviceName' disconnected: ${e.message}")
+                }
+            } finally {
+                close()
+            }
+        }
+
+        fun close(skipCleanupBroadcast: Boolean = false) {
+            if (!closed.compareAndSet(false, true)) return
+            writerThread?.interrupt()
+            try { socket.close() } catch (_: Exception) {}
+            val removed = activeClients.remove(clientId, this)
+            if (removed && !skipCleanupBroadcast) {
+                Log.i(TAG, "Client '$deviceName' removed (${activeClients.size} remaining)")
+                onClientListChanged()
+            }
+        }
+    }
+
+    // --- Parent-to-Parent Relay (NEVER plays audio on the child device!) ---
+
+    private fun relayIntercomAudio(senderId: String, payload: ByteArray) {
+        val decoded = Protocol.decodeIntercomAudio(payload) ?: return
+        val (targetId, audioBytes) = decoded
+        if (audioBytes.isEmpty()) return
+        val relayed = Protocol.Frame(
+            Protocol.FRAME_INTERCOM_AUDIO,
+            Protocol.encodeIntercomAudio(senderId, audioBytes)
+        )
+        if (targetId == Protocol.TARGET_ALL_PARENTS) {
+            for ((id, client) in activeClients) {
+                if (id != senderId) client.enqueueAudio(relayed)
+            }
+        } else if (targetId != senderId) {
+            activeClients[targetId]?.enqueueAudio(relayed)
+        }
+    }
+
+    private fun relayIntercomState(senderId: String, senderName: String, payload: ByteArray) {
+        try {
+            val msg = Protocol.decodeClientIntercomState(payload)
+            val relayed = Protocol.Frame(
+                Protocol.FRAME_INTERCOM_STATE,
+                Protocol.encodeRelayedIntercomState(senderId, senderName, msg.active, msg.mode)
+            )
+            if (msg.peerId == Protocol.TARGET_ALL_PARENTS) {
+                for ((id, client) in activeClients) {
+                    if (id != senderId) client.enqueueControl(relayed)
+                }
+            } else if (msg.peerId != senderId) {
+                activeClients[msg.peerId]?.enqueueControl(relayed)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to relay intercom state", e)
+        }
+    }
+
+    private fun relayCallSignal(senderId: String, senderName: String, payload: ByteArray) {
+        try {
+            val sig = Protocol.decodeClientCallSignal(payload)
+            if (sig.peerId.isBlank() || sig.peerId == senderId) return
+            val relayed = Protocol.Frame(
+                Protocol.FRAME_CALL_SIGNAL,
+                Protocol.encodeRelayedCallSignal(senderId, senderName, sig.action)
+            )
+            activeClients[sig.peerId]?.enqueueControl(relayed)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to relay call signal", e)
+        }
+    }
+
+    // --- Notifications ---
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.childDevice),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setShowBadge(false)
+            }
+            notificationManager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = Intent(this, MonitorActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        val contentIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags)
+
+        val stopIntent = Intent(this, MonitorService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(this, 1, stopIntent, piFlags)
+
+        val listeners = getListenerInfoList()
+        val contentText = if (listeners.isEmpty()) {
+            getString(R.string.childNotificationWaiting, boundPort)
+        } else {
+            getString(R.string.childNotificationStreaming, listeners.joinToString(", ") { it.name })
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.listening_notification)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentTitle(getString(R.string.childDevice))
+            .setContentText(contentText)
+            .setContentIntent(contentIntent)
+            .addAction(0, getString(R.string.stop), stopPendingIntent)
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!serviceRunning.get()) return
+        try {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+        }
+    }
+
+    inner class MonitorBinder : Binder() {
+        val service: MonitorService
+            get() = this@MonitorService
+    }
+
+    companion object {
+        const val TAG = "MonitorService"
+        const val CHANNEL_ID = "MonitorServiceChannel"
+        const val NOTIFICATION_ID = 1338
+        const val ACTION_STOP = "de.rochefort.childmonitor.action.STOP_MONITOR"
+
+        private const val MAX_CLIENTS = 8
+        private const val AUDIO_QUEUE_CAPACITY = 64
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000
+        private const val CLIENT_READ_TIMEOUT_MS = 12_000
+        private const val PING_INTERVAL_MS = 3_000L
+        private const val MAX_PIN_ATTEMPTS = 5
+        private const val PIN_LOCKOUT_MS = 30_000L
+    }
+}

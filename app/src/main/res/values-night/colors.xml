@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark / night-friendly palette -->
+    <color name="bg_app">#0D1218</color>
+    <color name="surface_card">#17202A</color>
+    <color name="surface_card_alt">#1E2A38</color>
+    <color name="stroke_subtle">#2A394A</color>
+
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#94A3B8</color>
+
+    <color name="accent_primary">#38BDF8</color>
+    <color name="accent_on_primary">#071924</color>
+
+    <color name="status_live">#34D399</color>
+    <color name="status_live_bg">#123028</color>
+    <color name="status_warn">#FBBF24</color>
+    <color name="status_warn_bg">#332812</color>
+    <color name="status_error">#F87171</color>
+    <color name="status_error_bg">#38191D</color>
+    <color name="status_other_bg">#163045</color>
+
+    <color name="waveform_bg">#111922</color>
+    <color name="waveform_grid">#1E2C3B</color>
+    <color name="waveform_bar_low">#0EA5E9</color>
+    <color name="waveform_bar_mid">#38BDF8</color>
+    <color name="waveform_bar_high">#FBBF24</color>
+</resources>

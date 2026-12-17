@@ -1,0 +1,11 @@
+Branden Archer:
+   Initial concept and implementation
+Naofumi Fukue:
+   Added Japanese translation
+Enguerrand de Rochefort
+   Continuation of implementation
+Child Monitor v2.0 Fork Contributors (2026)
+   Reliability overhaul, dual-layer discovery, multi-parent listening, 4-digit PIN pairing, and dark UI
+
+Anybody who has contributed code to Child Monitor (or Protect Baby Monitor) is considered
+an author. Send pull requests to this project for additions to this file.

@@ -1,0 +1,1366 @@
+/*
+ * This file is part of Child Monitor (v2.1 fork).
+ * Modified 2026: Added framed protocol, 4-digit PIN auth + remembered device token,
+ * multi-listener presence, automatic reconnect, AND parent-to-parent Walkie-Talkie (PTT)
+ * + full-duplex Call audio mixed cleanly alongside the baby stream.
+ *
+ * Child Monitor is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Child Monitor is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Child Monitor. If not, see <http://www.gnu.org/licenses/>.
+ */
+package de.rochefort.childmonitor
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class ListenService : Service() {
+
+    enum class Status {
+        CONNECTING,
+        AUTHENTICATING,
+        PIN_REQUIRED,
+        LISTENING,
+        RECONNECTING,
+        DISCONNECTED
+    }
+
+    enum class CallStatus {
+        NONE,
+        OUTGOING_RINGING,
+        INCOMING_RINGING,
+        ACTIVE
+    }
+
+    data class CallState(
+        val status: CallStatus = CallStatus.NONE,
+        val peerId: String = "",
+        val peerName: String = "",
+        val isMicMuted: Boolean = false
+    )
+
+    data class ListenState(
+        val status: Status,
+        val childId: String,
+        val childName: String,
+        val address: String,
+        val port: Int,
+        val allListeners: List<Protocol.ListenerInfo>,
+        val otherListeners: List<Protocol.ListenerInfo>,
+        val isMuted: Boolean,
+        val reconnectAttempt: Int = 0,
+        val pinError: String? = null,
+        val retryAfterSec: Int = 0,
+        val disconnectReason: String? = null,
+        val pttTargetId: String? = null,
+        val incomingSpeakers: Map<String, String> = emptyMap(),
+        val callState: CallState = CallState()
+    )
+
+    private val binder: IBinder = ListenBinder()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    val volumeHistory = VolumeHistory(240)
+
+    private lateinit var prefs: DevicePrefs
+    private lateinit var notificationManager: NotificationManager
+    private lateinit var connectivityManager: ConnectivityManager
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val sessionGen = AtomicInteger(0)
+    private val muted = AtomicBoolean(false)
+    @Volatile
+    private var activeSocket: Socket? = null
+    @Volatile
+    private var activeOutboundQueue: ArrayBlockingQueue<Protocol.Frame>? = null
+    @Volatile
+    private var activeBabyTrack: AudioTrack? = null
+
+    private var listenThread: Thread? = null
+    private val reconnectWakeLockObj = Object()
+
+    // Intercom microphone capture state
+    private val micLock = Any()
+    private val micRunning = AtomicBoolean(false)
+    private var micThread: Thread? = null
+    @Volatile
+    private var micTargetId: String? = null
+
+    @Volatile
+    private var currentState = ListenState(
+        status = Status.DISCONNECTED,
+        childId = "",
+        childName = "",
+        address = "",
+        port = Protocol.DEFAULT_STREAM_PORT,
+        allListeners = emptyList(),
+        otherListeners = emptyList(),
+        isMuted = false
+    )
+
+    private var lastUiUpdateMs = 0L
+
+    var onStateChanged: ((ListenState) -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null) {
+                val snap = currentState
+                mainHandler.post { value.invoke(snap) }
+            }
+        }
+
+    var onVolumeUpdate: (() -> Unit)? = null
+    var onEventMessage: ((String) -> Unit)? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = DevicePrefs(this)
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        createNotificationChannels()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            Log.i(TAG, "Stop action received from notification")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val address = intent?.getStringExtra(EXTRA_ADDRESS)
+        val port = intent?.getIntExtra(EXTRA_PORT, Protocol.DEFAULT_STREAM_PORT) ?: Protocol.DEFAULT_STREAM_PORT
+        val name = intent?.getStringExtra(EXTRA_NAME) ?: address.orEmpty()
+        val childId = intent?.getStringExtra(EXTRA_CHILD_ID).orEmpty()
+
+        startOrUpdateForeground(includeMic = false)
+
+        if (!address.isNullOrBlank()) {
+            val s = currentState
+            val sameTarget = s.address == address && s.port == port &&
+                (s.status == Status.CONNECTING || s.status == Status.AUTHENTICATING || s.status == Status.LISTENING)
+            if (!sameTarget) {
+                startConnection(address, port, name, childId, pinAttempt = null)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        Log.i(TAG, "ListenService stopping")
+        stopCurrentSession()
+        unregisterNetworkCallback()
+        releaseLocks()
+        mainHandler.removeCallbacksAndMessages(null)
+        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+        notificationManager.cancel(NOTIFICATION_ID)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
+    fun getCurrentState(): ListenState = currentState
+
+    fun submitPin(pin: String) {
+        val s = currentState
+        if (s.address.isBlank()) return
+        startConnection(s.address, s.port, s.childName, s.childId, pinAttempt = pin)
+    }
+
+    fun reconnectNow() {
+        val s = currentState
+        if (s.address.isBlank()) return
+        startConnection(s.address, s.port, s.childName, s.childId, pinAttempt = null)
+    }
+
+    fun toggleMute(): Boolean {
+        val nowMuted = !muted.get()
+        muted.set(nowMuted)
+        updateState(currentState.copy(isMuted = nowMuted))
+        return nowMuted
+    }
+
+    // --- Parent-to-Parent Walkie-Talkie (PTT) Controls ---
+
+    fun startPtt(targetId: String): Boolean {
+        val s = currentState
+        if (s.status != Status.LISTENING) return false
+        if (!hasRecordAudioPermission()) return false
+        if (s.callState.status == CallStatus.ACTIVE) return false
+
+        updateState(s.copy(pttTargetId = targetId))
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_INTERCOM_STATE,
+                Protocol.encodeClientIntercomState(targetId, active = true, mode = Protocol.INTERCOM_MODE_PTT)
+            )
+        )
+        startIntercomMic(targetId)
+        return true
+    }
+
+    fun stopPtt() {
+        val s = currentState
+        val target = s.pttTargetId ?: return
+        updateState(s.copy(pttTargetId = null))
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_INTERCOM_STATE,
+                Protocol.encodeClientIntercomState(target, active = false, mode = Protocol.INTERCOM_MODE_PTT)
+            )
+        )
+        if (s.callState.status != CallStatus.ACTIVE) {
+            stopIntercomMic()
+        }
+    }
+
+    // --- Parent-to-Parent Full-Duplex Call Controls ---
+
+    fun startCall(peerId: String, peerName: String): Boolean {
+        val s = currentState
+        if (s.status != Status.LISTENING) return false
+        if (!hasRecordAudioPermission()) return false
+        if (s.callState.status != CallStatus.NONE) return false
+
+        stopPtt()
+        updateState(
+            s.copy(
+                callState = CallState(
+                    status = CallStatus.OUTGOING_RINGING,
+                    peerId = peerId,
+                    peerName = peerName,
+                    isMicMuted = false
+                )
+            )
+        )
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CALL_SIGNAL,
+                Protocol.encodeClientCallSignal(peerId, Protocol.CALL_INVITE)
+            )
+        )
+        return true
+    }
+
+    fun cancelOutgoingCall() {
+        val call = currentState.callState
+        if (call.status != CallStatus.OUTGOING_RINGING) return
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CALL_SIGNAL,
+                Protocol.encodeClientCallSignal(call.peerId, Protocol.CALL_CANCEL)
+            )
+        )
+        updateState(currentState.copy(callState = CallState()))
+    }
+
+    fun acceptIncomingCall(): Boolean {
+        val s = currentState
+        val call = s.callState
+        if (call.status != CallStatus.INCOMING_RINGING) return false
+        if (!hasRecordAudioPermission()) return false
+
+        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+        stopPtt()
+        updateState(
+            s.copy(
+                callState = call.copy(status = CallStatus.ACTIVE, isMicMuted = false)
+            )
+        )
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CALL_SIGNAL,
+                Protocol.encodeClientCallSignal(call.peerId, Protocol.CALL_ACCEPT)
+            )
+        )
+        startIntercomMic(call.peerId)
+        updateBabyDucking()
+        return true
+    }
+
+    fun declineIncomingCall() {
+        val call = currentState.callState
+        if (call.status != CallStatus.INCOMING_RINGING) return
+        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CALL_SIGNAL,
+                Protocol.encodeClientCallSignal(call.peerId, Protocol.CALL_DECLINE)
+            )
+        )
+        updateState(currentState.copy(callState = CallState()))
+    }
+
+    fun endCall() {
+        val call = currentState.callState
+        if (call.status == CallStatus.NONE) return
+        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+        val signal = when (call.status) {
+            CallStatus.OUTGOING_RINGING -> Protocol.CALL_CANCEL
+            CallStatus.INCOMING_RINGING -> Protocol.CALL_DECLINE
+            else -> Protocol.CALL_END
+        }
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CALL_SIGNAL,
+                Protocol.encodeClientCallSignal(call.peerId, signal)
+            )
+        )
+        stopIntercomMic()
+        updateState(currentState.copy(callState = CallState()))
+        updateBabyDucking()
+    }
+
+    fun toggleCallMicMute() {
+        val s = currentState
+        val call = s.callState
+        if (call.status != CallStatus.ACTIVE) return
+        val nextMuted = !call.isMicMuted
+        updateState(s.copy(callState = call.copy(isMicMuted = nextMuted)))
+        if (nextMuted) {
+            stopIntercomMic()
+        } else {
+            startIntercomMic(call.peerId)
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun enqueueControlOutbound(frame: Protocol.Frame) {
+        val q = activeOutboundQueue ?: return
+        while (!q.offer(frame)) {
+            if (q.poll() == null) break
+        }
+    }
+
+    private fun enqueueAudioOutbound(frame: Protocol.Frame) {
+        val q = activeOutboundQueue ?: return
+        if (!q.offer(frame)) {
+            q.poll()
+            q.offer(frame)
+        }
+    }
+
+    // --- Intercom Mic Capture Thread ---
+
+    private fun startIntercomMic(targetId: String) {
+        if (!hasRecordAudioPermission()) return
+        synchronized(micLock) {
+            micTargetId = targetId
+            if (micRunning.get()) return
+            micRunning.set(true)
+            startOrUpdateForeground(includeMic = true)
+            micThread = Thread({
+                runIntercomMicLoop()
+            }, "IntercomMicThread").apply {
+                priority = Thread.MAX_PRIORITY
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun stopIntercomMic() {
+        synchronized(micLock) {
+            micRunning.set(false)
+            micTargetId = null
+            micThread?.interrupt()
+            micThread = null
+            startOrUpdateForeground(includeMic = false)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runIntercomMicLoop() {
+        val frequency = AudioCodecDefines.FREQUENCY
+        val channelConfig = AudioCodecDefines.CHANNEL_CONFIGURATION_IN
+        val encoding = AudioCodecDefines.ENCODING
+        val minBuf = AudioRecord.getMinBufferSize(frequency, channelConfig, encoding)
+        if (minBuf <= 0) {
+            micRunning.set(false)
+            return
+        }
+
+        val recordBufBytes = (minBuf * 2).coerceAtLeast(1280)
+        val chunkSamples = 320 // 40ms at 8kHz
+
+        val audioRecord = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                frequency,
+                channelConfig,
+                encoding,
+                recordBufBytes
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create intercom AudioRecord", e)
+            micRunning.set(false)
+            return
+        }
+
+        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            try { audioRecord.release() } catch (_: Exception) {}
+            micRunning.set(false)
+            return
+        }
+
+        // Attach hardware echo cancellation & noise suppression when available
+        var aec: AcousticEchoCanceler? = null
+        var ns: NoiseSuppressor? = null
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                aec = AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                ns = NoiseSuppressor.create(audioRecord.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        val pcmBuffer = ShortArray(chunkSamples)
+        val ulawBuffer = ByteArray(chunkSamples)
+
+        try {
+            audioRecord.startRecording()
+            while (micRunning.get() && !Thread.currentThread().isInterrupted) {
+                val target = micTargetId ?: break
+                val read = audioRecord.read(pcmBuffer, 0, chunkSamples)
+                if (read > 0) {
+                    val encoded = AudioCodecDefines.CODEC.encode(pcmBuffer, read, ulawBuffer, 0)
+                    if (encoded > 0) {
+                        val payload = Protocol.encodeIntercomAudio(target, ulawBuffer, encoded)
+                        enqueueAudioOutbound(Protocol.Frame(Protocol.FRAME_INTERCOM_AUDIO, payload))
+                    }
+                } else if (read < 0) {
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Intercom mic loop ended: ${e.message}")
+        } finally {
+            try { aec?.release() } catch (_: Exception) {}
+            try { ns?.release() } catch (_: Exception) {}
+            try { audioRecord.stop() } catch (_: Exception) {}
+            try { audioRecord.release() } catch (_: Exception) {}
+            micRunning.set(false)
+        }
+    }
+
+    // --- Session & Connection Management ---
+
+    private fun stopCurrentSession() {
+        stopIntercomMic()
+        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+        sessionGen.incrementAndGet()
+        synchronized(reconnectWakeLockObj) {
+            reconnectWakeLockObj.notifyAll()
+        }
+        activeOutboundQueue = null
+        activeBabyTrack = null
+        try {
+            activeSocket?.close()
+        } catch (_: Exception) {
+        }
+        activeSocket = null
+        listenThread?.interrupt()
+        listenThread = null
+    }
+
+    private fun startConnection(
+        address: String,
+        port: Int,
+        name: String,
+        childId: String,
+        pinAttempt: String?
+    ) {
+        stopCurrentSession()
+        acquireLocks()
+        registerNetworkCallback()
+        volumeHistory.clear()
+
+        val gen = sessionGen.incrementAndGet()
+        updateState(
+            ListenState(
+                status = Status.CONNECTING,
+                childId = childId,
+                childName = name.ifBlank { address },
+                address = address,
+                port = port,
+                allListeners = emptyList(),
+                otherListeners = emptyList(),
+                isMuted = muted.get()
+            )
+        )
+
+        val thread = Thread({
+            connectionLoop(gen, address, port, name.ifBlank { address }, childId, pinAttempt)
+        }, "ListenServiceThread")
+        thread.isDaemon = true
+        listenThread = thread
+        thread.start()
+    }
+
+    private fun connectionLoop(
+        gen: Int,
+        address: String,
+        port: Int,
+        initialName: String,
+        initialChildId: String,
+        initialPin: String?
+    ) {
+        var everConnected = false
+        var attempt = 0
+        var alertPlayedForOutage = false
+        var outageStartMs = 0L
+        var pendingPin = initialPin
+        var knownName = initialName
+        var knownChildId = initialChildId
+
+        while (sessionGen.get() == gen && !Thread.currentThread().isInterrupted) {
+            attempt++
+            updateState(
+                currentState.copy(
+                    status = if (everConnected) Status.RECONNECTING else Status.CONNECTING,
+                    reconnectAttempt = attempt,
+                    pinError = null,
+                    disconnectReason = null,
+                    pttTargetId = null,
+                    incomingSpeakers = emptyMap(),
+                    callState = CallState()
+                )
+            )
+
+            val outcome = runSingleConnection(
+                gen = gen,
+                address = address,
+                port = port,
+                pinAttempt = pendingPin,
+                onHello = { hello ->
+                    knownName = hello.childName
+                    knownChildId = hello.childId
+                },
+                onConnected = {
+                    everConnected = true
+                    attempt = 0
+                    alertPlayedForOutage = false
+                    outageStartMs = 0L
+                    pendingPin = null
+                }
+            )
+
+            pendingPin = null
+            stopIntercomMic()
+            notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+
+            if (sessionGen.get() != gen) break
+
+            when (outcome) {
+                is AttemptOutcome.PinRequired -> {
+                    updateState(
+                        currentState.copy(
+                            status = Status.PIN_REQUIRED,
+                            childId = knownChildId,
+                            childName = knownName,
+                            allListeners = emptyList(),
+                            otherListeners = emptyList(),
+                            pinError = outcome.errorMessage,
+                            retryAfterSec = outcome.retryAfterSec,
+                            pttTargetId = null,
+                            incomingSpeakers = emptyMap(),
+                            callState = CallState()
+                        )
+                    )
+                    return
+                }
+
+                is AttemptOutcome.ProtocolMismatch -> {
+                    playAlert()
+                    updateState(
+                        currentState.copy(
+                            status = Status.DISCONNECTED,
+                            allListeners = emptyList(),
+                            otherListeners = emptyList(),
+                            disconnectReason = outcome.reason,
+                            pttTargetId = null,
+                            incomingSpeakers = emptyMap(),
+                            callState = CallState()
+                        )
+                    )
+                    return
+                }
+
+                is AttemptOutcome.ConnectionError -> {
+                    Log.w(TAG, "Connection attempt #$attempt failed: ${outcome.reason}")
+                    if (!everConnected && attempt >= MAX_INITIAL_ATTEMPTS) {
+                        playAlert()
+                        updateState(
+                            currentState.copy(
+                                status = Status.DISCONNECTED,
+                                allListeners = emptyList(),
+                                otherListeners = emptyList(),
+                                disconnectReason = outcome.reason,
+                                pttTargetId = null,
+                                incomingSpeakers = emptyMap(),
+                                callState = CallState()
+                            )
+                        )
+                        return
+                    }
+
+                    if (everConnected) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (outageStartMs == 0L) outageStartMs = now
+                        if (!alertPlayedForOutage && (now - outageStartMs >= OUTAGE_ALERT_DELAY_MS || attempt >= 3)) {
+                            alertPlayedForOutage = true
+                            playAlert()
+                        }
+                    }
+
+                    val backoffMs = when (attempt) {
+                        1 -> 1500L
+                        2 -> 2500L
+                        3 -> 4000L
+                        else -> 5000L
+                    }
+
+                    synchronized(reconnectWakeLockObj) {
+                        if (sessionGen.get() != gen) return
+                        try {
+                            reconnectWakeLockObj.wait(backoffMs)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed class AttemptOutcome {
+        data class PinRequired(val errorMessage: String? = null, val retryAfterSec: Int = 0) : AttemptOutcome()
+        data class ProtocolMismatch(val reason: String) : AttemptOutcome()
+        data class ConnectionError(val reason: String) : AttemptOutcome()
+    }
+
+    private fun runSingleConnection(
+        gen: Int,
+        address: String,
+        port: Int,
+        pinAttempt: String?,
+        onHello: (Protocol.ServerHello) -> Unit,
+        onConnected: () -> Unit
+    ): AttemptOutcome {
+        val socket = Socket()
+        activeSocket = socket
+        var writerThread: Thread? = null
+        var babyTrack: AudioTrack? = null
+        var intercomTrack: AudioTrack? = null
+
+        try {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
+            if (sessionGen.get() != gen) return AttemptOutcome.ConnectionError("Cancelled")
+
+            socket.soTimeout = READ_TIMEOUT_MS
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
+            val output = BufferedOutputStream(socket.getOutputStream())
+
+            // 1. Verify magic header
+            if (!Protocol.readAndVerifyMagicHeader(input)) {
+                return AttemptOutcome.ProtocolMismatch(
+                    "Device on $address:$port is not running Child Monitor v2"
+                )
+            }
+
+            // 2. Read SERVER_HELLO
+            val helloFrame = Protocol.readFrame(input)
+                ?: return AttemptOutcome.ConnectionError("Child closed connection during handshake")
+            if (helloFrame.type != Protocol.FRAME_SERVER_HELLO) {
+                return AttemptOutcome.ProtocolMismatch("Unexpected handshake frame")
+            }
+            val hello = Protocol.ServerHello.fromJsonBytes(helloFrame.payload)
+            onHello(hello)
+
+            updateState(
+                currentState.copy(
+                    status = Status.AUTHENTICATING,
+                    childId = hello.childId,
+                    childName = hello.childName
+                )
+            )
+
+            // 3. Check PIN / saved token
+            val savedToken = prefs.getAuthTokenForChild(hello.childId)
+            val pinProof = pinAttempt?.let { Protocol.computePinProof(it, hello.nonce) }
+
+            if (hello.pinRequired && savedToken.isNullOrBlank() && pinProof.isNullOrBlank()) {
+                return AttemptOutcome.PinRequired()
+            }
+
+            // 4. Send CLIENT_AUTH
+            val auth = Protocol.ClientAuth(
+                clientId = prefs.deviceId,
+                deviceName = prefs.deviceName,
+                authToken = savedToken,
+                pinProof = pinProof
+            )
+            Protocol.writeFrame(output, Protocol.FRAME_CLIENT_AUTH, auth.toJsonBytes())
+
+            // 5. Read AUTH_RESULT
+            val authFrame = Protocol.readFrame(input)
+                ?: return AttemptOutcome.ConnectionError("Connection closed during authentication")
+            if (authFrame.type != Protocol.FRAME_AUTH_RESULT) {
+                return AttemptOutcome.ProtocolMismatch("Unexpected auth response")
+            }
+            val authResult = Protocol.AuthResult.fromJsonBytes(authFrame.payload)
+
+            when (authResult.status) {
+                Protocol.STATUS_OK -> {
+                    if (!authResult.authToken.isNullOrBlank()) {
+                        prefs.saveAuthTokenForChild(hello.childId, authResult.authToken)
+                    }
+                    prefs.recentChild = RecentChild(
+                        childId = hello.childId,
+                        name = hello.childName,
+                        address = address,
+                        port = port,
+                        pinRequired = hello.pinRequired
+                    )
+                }
+
+                Protocol.STATUS_PIN_REQUIRED -> {
+                    prefs.clearAuthTokenForChild(hello.childId)
+                    return AttemptOutcome.PinRequired()
+                }
+
+                Protocol.STATUS_INVALID_PIN -> {
+                    return AttemptOutcome.PinRequired(
+                        errorMessage = getString(R.string.wrongPinMessage)
+                    )
+                }
+
+                Protocol.STATUS_RATE_LIMITED -> {
+                    return AttemptOutcome.PinRequired(
+                        errorMessage = getString(R.string.rateLimitedMessage, authResult.retryAfterSec),
+                        retryAfterSec = authResult.retryAfterSec
+                    )
+                }
+
+                else -> {
+                    return AttemptOutcome.ConnectionError(authResult.message ?: "Authentication rejected")
+                }
+            }
+
+            // 6. Set up TWO simultaneous AudioTracks:
+            //    - babyTrack: plays the child's room continuously
+            //    - intercomTrack: mixes in parent-to-parent Walkie-Talkie / Call audio cleanly
+            val sampleRate = hello.sampleRate.takeIf { it > 0 } ?: AudioCodecDefines.FREQUENCY
+            babyTrack = createAudioTrack(sampleRate, bufferMultiplier = 3, minBytes = 3200)
+            intercomTrack = createAudioTrack(sampleRate, bufferMultiplier = 2, minBytes = 1920)
+            babyTrack.play()
+            intercomTrack.play()
+            activeBabyTrack = babyTrack
+
+            // 7. Start unified outbound writer + periodic PING thread
+            val outboundQueue = ArrayBlockingQueue<Protocol.Frame>(64)
+            activeOutboundQueue = outboundQueue
+            writerThread = Thread({
+                try {
+                    while (sessionGen.get() == gen && !socket.isClosed && !Thread.currentThread().isInterrupted) {
+                        val outFrame = outboundQueue.poll(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                        if (outFrame != null) {
+                            Protocol.writeFrame(output, outFrame.type, outFrame.payload)
+                        } else {
+                            Protocol.writeFrame(output, Protocol.FRAME_PING, Protocol.EMPTY_PAYLOAD)
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                } catch (e: Exception) {
+                    Log.d(TAG, "Outbound writer stopped: ${e.message}")
+                    try { socket.close() } catch (_: Exception) {}
+                }
+            }, "ListenOutboundWriter").apply {
+                isDaemon = true
+                start()
+            }
+
+            onConnected()
+            updateState(
+                currentState.copy(
+                    status = Status.LISTENING,
+                    childId = hello.childId,
+                    childName = hello.childName,
+                    reconnectAttempt = 0,
+                    pinError = null,
+                    disconnectReason = null
+                )
+            )
+
+            // 8. Main frame receive & dual-track playback loop
+            var babyDecodedBuffer = ShortArray(2048)
+            var intercomDecodedBuffer = ShortArray(2048)
+            val myId = prefs.deviceId
+
+            while (sessionGen.get() == gen && !Thread.currentThread().isInterrupted) {
+                val frame = Protocol.readFrame(input)
+                    ?: return AttemptOutcome.ConnectionError("Child device stopped streaming")
+
+                when (frame.type) {
+                    Protocol.FRAME_AUDIO -> {
+                        val len = frame.payload.size
+                        if (len > 0) {
+                            if (babyDecodedBuffer.size < len) {
+                                babyDecodedBuffer = ShortArray(len)
+                            }
+                            val decoded = AudioCodecDefines.CODEC.decode(babyDecodedBuffer, frame.payload, len, 0)
+                            if (decoded > 0) {
+                                if (!muted.get()) {
+                                    babyTrack.write(babyDecodedBuffer, 0, decoded)
+                                }
+                                volumeHistory.onAudioData(babyDecodedBuffer, decoded)
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastUiUpdateMs >= 50L) {
+                                    lastUiUpdateMs = now
+                                    onVolumeUpdate?.invoke()
+                                }
+                            }
+                        }
+                    }
+
+                    Protocol.FRAME_INTERCOM_AUDIO -> {
+                        val decodedPair = Protocol.decodeIntercomAudio(frame.payload)
+                        if (decodedPair != null) {
+                            val (_, ulaw) = decodedPair
+                            if (ulaw.isNotEmpty()) {
+                                if (intercomDecodedBuffer.size < ulaw.size) {
+                                    intercomDecodedBuffer = ShortArray(ulaw.size)
+                                }
+                                val decoded = AudioCodecDefines.CODEC.decode(
+                                    intercomDecodedBuffer,
+                                    ulaw,
+                                    ulaw.size,
+                                    0
+                                )
+                                if (decoded > 0) {
+                                    intercomTrack.write(intercomDecodedBuffer, 0, decoded)
+                                }
+                            }
+                        }
+                    }
+
+                    Protocol.FRAME_INTERCOM_STATE -> {
+                        handleIncomingIntercomState(frame.payload)
+                    }
+
+                    Protocol.FRAME_CALL_SIGNAL -> {
+                        handleIncomingCallSignal(frame.payload)
+                    }
+
+                    Protocol.FRAME_LISTENERS_UPDATE -> {
+                        val all = Protocol.decodeListenersUpdate(frame.payload)
+                        val others = all.filter { it.id != myId }
+                        val otherIds = others.map { it.id }.toSet()
+
+                        var state = currentState
+                        val filteredSpeakers = state.incomingSpeakers.filterKeys { it in otherIds }
+                        var nextCall = state.callState
+                        var nextPtt = state.pttTargetId
+
+                        // If our call peer disconnected, clean up the call gracefully
+                        if (nextCall.status != CallStatus.NONE && nextCall.peerId !in otherIds) {
+                            stopIntercomMic()
+                            notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+                            nextCall = CallState()
+                            emitEventMessage(getString(R.string.callEnded))
+                        }
+                        // If our PTT target disconnected, stop PTT cleanly
+                        if (nextPtt != null && nextPtt != Protocol.TARGET_ALL_PARENTS && nextPtt !in otherIds) {
+                            stopIntercomMic()
+                            nextPtt = null
+                        }
+
+                        state = state.copy(
+                            allListeners = all,
+                            otherListeners = others,
+                            incomingSpeakers = filteredSpeakers,
+                            callState = nextCall,
+                            pttTargetId = nextPtt
+                        )
+                        updateState(state)
+                        updateBabyDucking()
+                    }
+
+                    Protocol.FRAME_PING -> {
+                        enqueueControlOutbound(Protocol.Frame(Protocol.FRAME_PONG, Protocol.EMPTY_PAYLOAD))
+                    }
+
+                    Protocol.FRAME_PONG -> {
+                        // Keepalive acknowledged
+                    }
+                }
+            }
+            return AttemptOutcome.ConnectionError("Stopped")
+        } catch (e: IOException) {
+            return AttemptOutcome.ConnectionError(e.message ?: "Network error")
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected listen error", e)
+            return AttemptOutcome.ConnectionError(e.message ?: "Stream error")
+        } finally {
+            activeOutboundQueue = null
+            activeBabyTrack = null
+            writerThread?.interrupt()
+            try { babyTrack?.stop() } catch (_: Exception) {}
+            try { babyTrack?.release() } catch (_: Exception) {}
+            try { intercomTrack?.stop() } catch (_: Exception) {}
+            try { intercomTrack?.release() } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
+            if (activeSocket === socket) {
+                activeSocket = null
+            }
+        }
+    }
+
+    private fun handleIncomingIntercomState(payload: ByteArray) {
+        try {
+            val msg = Protocol.decodeRelayedIntercomState(payload)
+            if (msg.peerId.isBlank()) return
+            val s = currentState
+            val speakers = s.incomingSpeakers.toMutableMap()
+            if (msg.active) {
+                speakers[msg.peerId] = msg.peerName
+            } else {
+                speakers.remove(msg.peerId)
+            }
+            updateState(s.copy(incomingSpeakers = speakers))
+            updateBabyDucking()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse intercom state", e)
+        }
+    }
+
+    private fun handleIncomingCallSignal(payload: ByteArray) {
+        try {
+            val sig = Protocol.decodeRelayedCallSignal(payload)
+            if (sig.peerId.isBlank()) return
+            val s = currentState
+            val call = s.callState
+
+            when (sig.action) {
+                Protocol.CALL_INVITE -> {
+                    if (call.status == CallStatus.NONE) {
+                        updateState(
+                            s.copy(
+                                callState = CallState(
+                                    status = CallStatus.INCOMING_RINGING,
+                                    peerId = sig.peerId,
+                                    peerName = sig.peerName
+                                )
+                            )
+                        )
+                        playAlert()
+                        postIncomingCallAlertNotification(sig.peerName)
+                    } else if (call.status == CallStatus.OUTGOING_RINGING && call.peerId == sig.peerId) {
+                        // Both tapped Call at the exact same moment -> connect immediately!
+                        updateState(s.copy(callState = call.copy(status = CallStatus.ACTIVE)))
+                        startIntercomMic(sig.peerId)
+                        updateBabyDucking()
+                    } else {
+                        // Busy in another call
+                        enqueueControlOutbound(
+                            Protocol.Frame(
+                                Protocol.FRAME_CALL_SIGNAL,
+                                Protocol.encodeClientCallSignal(sig.peerId, Protocol.CALL_DECLINE)
+                            )
+                        )
+                    }
+                }
+
+                Protocol.CALL_ACCEPT -> {
+                    if (call.status == CallStatus.OUTGOING_RINGING && call.peerId == sig.peerId) {
+                        updateState(s.copy(callState = call.copy(status = CallStatus.ACTIVE, isMicMuted = false)))
+                        startIntercomMic(sig.peerId)
+                        updateBabyDucking()
+                    }
+                }
+
+                Protocol.CALL_DECLINE -> {
+                    if (call.status == CallStatus.OUTGOING_RINGING && call.peerId == sig.peerId) {
+                        updateState(s.copy(callState = CallState()))
+                        emitEventMessage(getString(R.string.callDeclined, sig.peerName))
+                    }
+                }
+
+                Protocol.CALL_CANCEL -> {
+                    if (call.status == CallStatus.INCOMING_RINGING && call.peerId == sig.peerId) {
+                        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+                        updateState(s.copy(callState = CallState()))
+                    }
+                }
+
+                Protocol.CALL_END -> {
+                    if (call.peerId == sig.peerId && call.status != CallStatus.NONE) {
+                        notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+                        stopIntercomMic()
+                        updateState(s.copy(callState = CallState()))
+                        updateBabyDucking()
+                        emitEventMessage(getString(R.string.callEnded))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse call signal", e)
+        }
+    }
+
+    private fun updateBabyDucking() {
+        val track = activeBabyTrack ?: return
+        val s = currentState
+        val shouldDuck = s.incomingSpeakers.isNotEmpty() || s.callState.status == CallStatus.ACTIVE
+        try {
+            track.setVolume(if (shouldDuck) 0.45f else 1.0f)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun emitEventMessage(message: String) {
+        mainHandler.post {
+            onEventMessage?.invoke(message)
+        }
+    }
+
+    private fun createAudioTrack(sampleRate: Int, bufferMultiplier: Int, minBytes: Int): AudioTrack {
+        val channelConfig = AudioCodecDefines.CHANNEL_CONFIGURATION_OUT
+        val encoding = AudioCodecDefines.ENCODING
+        val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelConfig, encoding)
+            .coerceAtLeast(1024)
+        val bufferSize = (minBuf * bufferMultiplier).coerceAtLeast(minBytes)
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelConfig)
+            .setEncoding(encoding)
+            .build()
+        return AudioTrack.Builder()
+            .setAudioAttributes(attrs)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+
+    private fun playAlert() {
+        mainHandler.post {
+            try {
+                val mp = MediaPlayer()
+                val afd = resources.openRawResourceFd(R.raw.upward_beep_chromatic_fifths)
+                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                mp.setOnCompletionListener { it.release() }
+                mp.setOnErrorListener { player, _, _ ->
+                    player.release()
+                    true
+                }
+                mp.prepare()
+                mp.start()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to play alert", e)
+            }
+        }
+    }
+
+    // --- State & Notifications ---
+
+    private fun updateState(newState: ListenState) {
+        currentState = newState
+        updateNotification(newState)
+        mainHandler.post {
+            onStateChanged?.invoke(newState)
+        }
+    }
+
+    private fun startOrUpdateForeground(includeMic: Boolean) {
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (includeMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasRecordAudioPermission()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+        } else {
+            0
+        }
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(currentState), fgsType)
+        } catch (e: Exception) {
+            Log.w(TAG, "startForeground update warning: ${e.message}")
+        }
+    }
+
+    private fun createNotificationChannels() {
+        val ongoingChannel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.parentDevice),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setShowBadge(false)
+        }
+        notificationManager.createNotificationChannel(ongoingChannel)
+
+        val alertChannel = NotificationChannel(
+            CHANNEL_ALERTS_ID,
+            getString(R.string.otherParentsTitle),
+            NotificationManager.IMPORTANCE_HIGH
+        )
+        notificationManager.createNotificationChannel(alertChannel)
+    }
+
+    private fun postIncomingCallAlertNotification(callerName: String) {
+        val openIntent = Intent(this, ListenActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            2,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS_ID)
+            .setSmallIcon(R.drawable.listening_notification)
+            .setContentTitle(getString(R.string.incomingCallTitle, callerName))
+            .setContentText(getString(R.string.incomingCallSubtitle))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        try {
+            notificationManager.notify(CALL_ALERT_NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildNotification(state: ListenState): Notification {
+        val openIntent = Intent(this, ListenActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val contentIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags)
+
+        val stopIntent = Intent(this, ListenService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(this, 1, stopIntent, piFlags)
+
+        val name = state.childName.ifBlank { getString(R.string.childDevice) }
+        val text = when {
+            state.callState.status == CallStatus.ACTIVE ->
+                getString(R.string.inCallWith, state.callState.peerName)
+            state.callState.status == CallStatus.INCOMING_RINGING ->
+                getString(R.string.incomingCallTitle, state.callState.peerName)
+            state.incomingSpeakers.isNotEmpty() ->
+                getString(R.string.parentIsTalking, state.incomingSpeakers.values.joinToString(", "))
+            state.status == Status.CONNECTING || state.status == Status.AUTHENTICATING ->
+                getString(R.string.listenNotificationConnecting, name)
+            state.status == Status.PIN_REQUIRED ->
+                getString(R.string.pinRequiredStatus)
+            state.status == Status.LISTENING -> {
+                if (state.otherListeners.isNotEmpty()) {
+                    val others = state.otherListeners.joinToString(", ") { it.name }
+                    getString(R.string.listenNotificationAlso, name, others)
+                } else {
+                    getString(R.string.listenNotificationListening, name)
+                }
+            }
+            state.status == Status.RECONNECTING ->
+                getString(R.string.listenNotificationReconnecting, name)
+            else ->
+                getString(R.string.listenNotificationDisconnected, name)
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.listening_notification)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text)
+            .setContentIntent(contentIntent)
+            .addAction(0, getString(R.string.stop), stopPendingIntent)
+            .build()
+    }
+
+    private fun updateNotification(state: ListenState) {
+        try {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+        } catch (_: Exception) {
+        }
+    }
+
+    // --- Power / Wi-Fi Locks & NetworkCallback ---
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
+        if (wakeLock == null) {
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ChildMonitor:ListenWakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to acquire WakeLock", e)
+            }
+        }
+        if (wifiLock == null) {
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "ChildMonitor:ListenWifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to acquire WifiLock", e)
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        wakeLock = null
+        wifiLock = null
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    Log.i(TAG, "Network available; nudging reconnect if waiting")
+                    synchronized(reconnectWakeLockObj) {
+                        reconnectWakeLockObj.notifyAll()
+                    }
+                }
+            }
+            networkCallback = cb
+            connectivityManager.registerNetworkCallback(request, cb)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not register NetworkCallback", e)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        networkCallback?.let {
+            try {
+                connectivityManager.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+    }
+
+    inner class ListenBinder : Binder() {
+        val service: ListenService
+            get() = this@ListenService
+    }
+
+    companion object {
+        const val TAG = "ListenService"
+        const val CHANNEL_ID = "ListenServiceChannel"
+        const val CHANNEL_ALERTS_ID = "ListenIntercomAlerts"
+        const val NOTIFICATION_ID = 902938409
+        const val CALL_ALERT_NOTIFICATION_ID = 902938410
+        const val ACTION_STOP = "de.rochefort.childmonitor.action.STOP_LISTEN"
+
+        const val EXTRA_ADDRESS = "address"
+        const val EXTRA_PORT = "port"
+        const val EXTRA_NAME = "name"
+        const val EXTRA_CHILD_ID = "child_id"
+
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val READ_TIMEOUT_MS = 10_000
+        private const val PING_INTERVAL_MS = 4_000L
+        private const val MAX_INITIAL_ATTEMPTS = 3
+        private const val OUTAGE_ALERT_DELAY_MS = 12_000L
+    }
+}
