@@ -30,10 +30,10 @@ To automatically build **signed release APKs** (and attach them to GitHub Releas
 
 | Secret | Description |
 | --- | --- |
-| `KEYSTORE_BASE64` | Base64-encoded `.jks` / `.keystore` file (`base64 -w0 release.jks`) |
-| `KEYSTORE_PASSWORD` | Keystore password |
-| `KEY_ALIAS` | Key alias inside the keystore |
-| `KEY_PASSWORD` | Private key password |
+| `SIGNING_KEY_BASE64` | Base64-encoded `.jks` / `.keystore` file (`base64 -w0 release.jks`) |
+| `SIGNING_STORE_PASSWORD` | Keystore password |
+| `SIGNING_KEY_ALIAS` | Key alias inside the keystore |
+| `SIGNING_KEY_PASSWORD` | Private key password |
 
 ## License
 
