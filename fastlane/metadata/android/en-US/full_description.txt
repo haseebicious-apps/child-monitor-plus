@@ -1,6 +1,12 @@
-<p>An Open Source Child Monitor for Android</p>
-<p>Child Monitor allows two Android devices to act as a baby monitor. The first device, left in the room with the baby, will advertise itself on the network and stream audio to a connected client. The second device, with the parent, will connect to the monitoring device and receive an audio stream.</p>
-<p>The project is a fork of Protect Baby Monitor which is declared as "on hiatus" by its developer.</p>
-<p>Child Monitor works on Android 5.0 (Lollipop) and newer, i.e. Android SDK 21.</p>
-<p>Warning: This version of Child Monitor is incompatible with versions older than 1.0!</p>
-<p>Bugfix in this release: Wrong color scaling of volume monitor background.</p>
+<p>Child Monitor Plus turns your Android phones into a reliable, local-only Wi-Fi baby monitor with no cloud accounts or servers.</p>
+<p>Place one phone in your child's room and listen from one or more parent phones on your home Wi-Fi network.</p>
+<p><b>Key Features:</b></p>
+<ul>
+<li>Reliable local discovery combining active UDP LAN probes with Android NsdManager mDNS, plus one-tap reconnect to your recent child device.</li>
+<li>Multiple parents can listen at the same time, with live indicators showing who else is connected.</li>
+<li>Parent-to-parent walkie-talkie (Hold to Talk) and full-duplex call with echo cancellation, mixed smoothly alongside the baby audio while the child device stays silent.</li>
+<li>Optional 4-digit PIN protection on the child device with HMAC-SHA256 verification, remembered parent devices, and per-device revocation.</li>
+<li>Overnight screen-off reliability with wake/Wi-Fi locks, keepalive heartbeats, and automatic reconnect after brief Wi-Fi drops.</li>
+<li>System, Light, and Dark themes, with an option to keep Child Mode always dark.</li>
+</ul>
+<p>Supports Android 8.0 (API 26) and newer. Modified GPLv3 fork of Child Monitor (rochefort) and Protect Baby Monitor (brarcher).</p>

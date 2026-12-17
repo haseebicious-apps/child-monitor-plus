@@ -1,1 +1,1 @@
-Child Monitor allows two Android devices to act as a baby monitor. 
+Local Wi-Fi baby monitor with multi-parent audio, PIN pairing, and intercom.

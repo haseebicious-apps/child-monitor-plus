@@ -34,7 +34,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
@@ -1116,29 +1115,69 @@ class ListenService : Service() {
             .build()
     }
 
+    /**
+     * Plays a gentle built-in two-tone ascending fifth chime (C5 -> G5) synthesized in PCM.
+     * Avoids external third-party audio assets.
+     */
     private fun playAlert() {
-        mainHandler.post {
+        Thread({
+            var track: AudioTrack? = null
             try {
-                val mp = MediaPlayer()
-                val afd = resources.openRawResourceFd(R.raw.upward_beep_chromatic_fifths)
-                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                afd.close()
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                mp.setOnCompletionListener { it.release() }
-                mp.setOnErrorListener { player, _, _ ->
-                    player.release()
-                    true
+                val sampleRate = 24000
+                val tone1Ms = 110
+                val gapMs = 30
+                val tone2Ms = 170
+                val totalSamples = sampleRate * (tone1Ms + gapMs + tone2Ms) / 1000
+                val pcm = ShortArray(totalSamples)
+
+                fun fillTone(startSample: Int, durationMs: Int, freqHz: Double) {
+                    val count = sampleRate * durationMs / 1000
+                    val fadeSamples = (sampleRate * 15 / 1000).coerceAtLeast(1)
+                    for (i in 0 until count) {
+                        val idx = startSample + i
+                        if (idx >= pcm.size) break
+                        val env = when {
+                            i < fadeSamples -> i.toDouble() / fadeSamples
+                            i > count - fadeSamples -> (count - i).toDouble() / fadeSamples
+                            else -> 1.0
+                        }.coerceIn(0.0, 1.0)
+                        val phase = 2.0 * kotlin.math.PI * freqHz * i / sampleRate
+                        val sample = (kotlin.math.sin(phase) * 0.35 * env * Short.MAX_VALUE).toInt()
+                        pcm[idx] = sample.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    }
                 }
-                mp.prepare()
-                mp.start()
+
+                fillTone(0, tone1Ms, 523.25) // C5
+                val note2Start = sampleRate * (tone1Ms + gapMs) / 1000
+                fillTone(note2Start, tone2Ms, 783.99) // G5
+
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .build()
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep((tone1Ms + gapMs + tone2Ms + 60).toLong())
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to play alert", e)
+                Log.w(TAG, "Failed to play alert chime", e)
+            } finally {
+                try { track?.stop() } catch (_: Exception) {}
+                try { track?.release() } catch (_: Exception) {}
             }
+        }, "AlertChimeThread").apply {
+            isDaemon = true
+            start()
         }
     }
 

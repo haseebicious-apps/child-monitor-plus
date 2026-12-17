@@ -1,42 +1,34 @@
 # Child Monitor Plus
 
-An open-source, simple, local Wi-Fi baby monitor for Android — rebuilt for overnight reliability, multiple parents listening simultaneously, parent-to-parent walkie-talkie & live call, and 4-digit PIN privacy.
+An open-source local Wi-Fi baby monitor for Android. Place one phone in your child's room and listen from one or more parent phones on your home network, with no cloud servers or accounts.
 
-> **Upstream Attribution:** This project is a modified fork of [Child Monitor](https://github.com/rochefort/child-monitor) by Enguerrand de Rochefort, which was itself forked from [Protect Baby Monitor](https://github.com/brarcher/protect-baby-monitor) by Branden Archer. Modified in 2026 under the GNU General Public License v3 (GPLv3).
+This project is a modified fork of [Child Monitor](https://github.com/rochefort/child-monitor) by Enguerrand de Rochefort, which was forked from [Protect Baby Monitor](https://github.com/brarcher/protect-baby-monitor) by Branden Archer. Modified in 2026 under the GNU General Public License v3 (GPLv3).
 
-## Installing & Staying Updated (Obtainium)
+## Features
 
-You can install signed APKs from the [GitHub Releases](https://github.com/haseebicious-apps/child-monitor-plus/releases) page, or add this repository URL directly to **Obtainium** for automatic updates on all your family devices:
+- **Reliable local discovery:** Combines active UDP LAN discovery (broadcast probes with direct unicast replies) with Android `NsdManager` mDNS (`registerServiceInfoCallback` on Android 14+ and a serialized retry queue on Android 8-13). Prefers reachable IPv4 addresses and saves your most recent child device for one-tap reconnect.
+- **Multiple parent listeners:** Up to 8 parent phones can listen at the same time. Each connection uses an isolated bounded audio queue so a temporary Wi-Fi drop on one phone does not interrupt other listeners.
+- **Live listener presence:** Give each device a custom name (such as Dad's Phone or Mom's Phone). Both the child screen and parent screens show who is currently listening.
+- **Parent-to-parent walkie-talkie and call:** Hold the talk button next to another listening parent's name to send a quick voice message out of their phone's speaker, or start a two-way call with echo cancellation. Baby monitor audio keeps playing underneath (gently lowered while the other parent speaks), and parent voice traffic is never played on the child device.
+- **4-digit PIN protection and trusted devices:** Set an optional 4-digit PIN on the child device. New parent devices authenticate once via HMAC-SHA256 challenge-response (with brute-force lockout), receive a per-device token, and reconnect automatically afterward. Any trusted device can be revoked from the child screen.
+- **Overnight background stability:** Holds partial wake, Wi-Fi, and multicast locks, monitors network changes via `NetworkCallback`, uses keepalive heartbeats, reconnects automatically after brief Wi-Fi drops, and works with the screen turned off.
+- **Themes:** Supports System, Light, and Dark themes, with an option to always keep Child Mode dark.
+- **Compatibility:** Supports Android 8.0 (API 26) and newer.
 
-```text
-https://github.com/haseebicious-apps/child-monitor-plus
-```
+## Installation
 
-## What's Improved in v2.0
+1. **Direct download:** Download the latest `child-monitor-plus-v*.apk` from the [GitHub Releases](https://github.com/haseebicious-apps/child-monitor-plus/releases) page and install it on your devices.
+2. **Automatic updates with Obtainium:** Add this repository URL in [Obtainium](https://github.com/ImranR98/Obtainium):
+   ```text
+   https://github.com/haseebicious-apps/child-monitor-plus
+   ```
 
-- **Reliable Local Wi-Fi Discovery:** Combines active UDP LAN discovery (broadcast + instant unicast replies) with fixed Android `NsdManager` mDNS (`registerServiceInfoCallback` on Android 14+ and a serialized retry queue on Android 5–13), prefers reachable IPv4 addresses, and remembers your recent child device for 1-tap reconnect.
-- **Multiple Parents Listening Simultaneously:** Both parents (up to 8 devices) can listen to the same child device at the same time using isolated per-client audio queues so one phone's Wi-Fi blip never stalls another.
-- **See Who Else Is Listening:** Each device can be given a friendly name (e.g., *Dad's Phone*, *Mom's Phone*). When another parent joins, every listening parent sees who else is connected, and the child device shows all active listeners.
-- **Parent-to-Parent Walkie-Talkie & Live Call:** Press and hold **Hold to Talk** next to another parent's name to send a quick voice message out of their phone's speaker — or tap **Call** for a full-duplex conversation with echo cancellation — all while the baby monitor audio keeps playing smoothly underneath (and the baby's room stays 100% silent!).
-- **4-Digit PIN Privacy + Remembered Devices:** Set an optional 4-digit PIN on the child device. New parent devices authenticate once using HMAC-SHA256 challenge-response (with brute-force lockout protection), receive a per-device token, and reconnect automatically in the future without re-entering the PIN. Individual trusted devices can be revoked anytime from the child screen.
-- **Overnight Screen-Off Reliability:** Holds `PARTIAL_WAKE_LOCK`, `WifiLock`, and `MulticastLock`, monitors Wi-Fi changes via `NetworkCallback`, uses fast keepalive heartbeats, automatically reconnects after transient Wi-Fi drops, and lets you safely turn the screen off in your child's room.
-- **Flexible Light / Dark / System Themes:** Clean Material 3 UI supporting **System**, **Light**, and **Dark** themes, plus an **"Always dark in Child Mode"** option for dark baby rooms. Supports Android 8.0 (API 26) and newer (including the original Pixel XL on Android 10 through modern Android 14+ devices).
+## Running Over a VPN
 
-## Building & Signing via GitHub Actions
-
-Every push runs `.github/workflows/build.yml` to run Android Lint and upload a debug APK artifact.
-
-To automatically build **signed release APKs** (and attach them to GitHub Releases on `v*` tags), add these four repository secrets under **Settings → Secrets and variables → Actions**:
-
-| Secret | Description |
-| --- | --- |
-| `SIGNING_KEY_BASE64` | Base64-encoded `.jks` / `.keystore` file (`base64 -w0 release.jks`) |
-| `SIGNING_STORE_PASSWORD` | Keystore password |
-| `SIGNING_KEY_ALIAS` | Key alias inside the keystore |
-| `SIGNING_KEY_PASSWORD` | Private key password |
+If your phones are not on the same local Wi-Fi network, you can connect over a private VPN (such as WireGuard or Tailscale). Expand **Manual IP / VPN** on the parent screen and enter the child device's VPN IP address and port (default `10000`).
 
 ## License
 
-This project is licensed under the **GNU General Public License v3.0 (GPLv3)** — see [LICENSE](LICENSE).
-The G.711 μ-law codec (`G711UCodec.kt`) is from the Android Open Source Project under the Apache License 2.0.
-Audio alert originals are from [freesound](https://freesound.org).
+Child Monitor Plus is licensed under the **GNU General Public License v3.0 (GPLv3)**. See [LICENSE](LICENSE).
+
+`G711UCodec.kt` is derived from the Android Open Source Project under the Apache License 2.0.

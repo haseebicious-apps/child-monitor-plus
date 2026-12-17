@@ -9,8 +9,13 @@ android {
         applicationId "io.github.haseebicious.childmonitor"
         minSdk 26
         targetSdk 34
-        versionCode 21
-        versionName "2.1.0"
+        versionCode 22
+        versionName "2.1.1"
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     signingConfigs {
@@ -41,12 +46,12 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_21
-        targetCompatibility JavaVersion.VERSION_21
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
-    kotlin {
-        jvmToolchain(21)
+    kotlinOptions {
+        jvmTarget = '17'
     }
 }
 

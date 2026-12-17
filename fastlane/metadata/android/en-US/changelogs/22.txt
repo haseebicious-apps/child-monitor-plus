@@ -1,0 +1,3 @@
+- Added original vector app icon and notification icon
+- Replaced external alert audio asset with built-in synthesized chime
+- F-Droid build hygiene: disabled Google dependenciesInfo block, removed foojay toolchain download, updated metadata and privacy policy
