@@ -58,6 +58,7 @@ data class DiscoveredChild(
  * Responds immediately to parent UDP DISCOVER probes and periodically broadcasts ANNOUNCE beacons.
  */
 class UdpBeaconResponder(
+    private val context: Context,
     private val infoProvider: () -> BeaconInfo
 ) {
     data class BeaconInfo(
@@ -123,8 +124,15 @@ class UdpBeaconResponder(
         }
 
         announceThread = Thread({
+            var cycle = 0
             while (running.get()) {
                 broadcastNow()
+                // Every 5th cycle (~15s), send a tiny unicast pulse to the router so older
+                // Wi-Fi chips and mesh bridge/ARP tables never go stale while the screen is off.
+                if (cycle % 5 == 0) {
+                    sendGatewayKeepalive()
+                }
+                cycle++
                 try {
                     Thread.sleep(ANNOUNCE_INTERVAL_MS)
                 } catch (_: InterruptedException) {
@@ -134,6 +142,19 @@ class UdpBeaconResponder(
         }, "UdpBeaconAnnouncer").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    private fun sendGatewayKeepalive() {
+        val sock = socket ?: return
+        if (!running.get() || sock.isClosed) return
+        try {
+            val gw = NetworkUtils.getDefaultGateway(context) ?: return
+            val pulse = byteArrayOf(0)
+            // Send 1-byte UDP discard-port pulse directly to router to keep Wi-Fi/ARP warm
+            sock.send(DatagramPacket(pulse, pulse.size, gw, 9))
+        } catch (e: Exception) {
+            Log.d(TAG, "Gateway keepalive pulse ignored: ${e.message}")
         }
     }
 
@@ -200,6 +221,7 @@ class UdpBeaconResponder(
  */
 class ChildDeviceScanner(
     context: Context,
+    private val unicastHintProvider: () -> List<String> = { emptyList() },
     private val onDevicesChanged: (List<DiscoveredChild>) -> Unit
 ) {
     private val appContext = context.applicationContext
@@ -381,6 +403,19 @@ class ChildDeviceScanner(
                 sock.send(packet)
             } catch (e: Exception) {
                 Log.d(TAG, "UDP discover send failed to $target: ${e.message}")
+            }
+        }
+
+        // Also send direct unicast probes to known recent/manual child IPs so discovery works
+        // even on mesh routers that filter cross-node broadcast and multicast packets.
+        for (host in unicastHintProvider()) {
+            if (host.isBlank()) continue
+            try {
+                val addr = InetAddress.getByName(host)
+                val packet = DatagramPacket(payload, payload.size, addr, Protocol.DISCOVERY_UDP_PORT)
+                sock.send(packet)
+            } catch (e: Exception) {
+                Log.d(TAG, "UDP unicast hint probe failed to $host: ${e.message}")
             }
         }
     }

@@ -18,6 +18,8 @@
  */
 package de.rochefort.childmonitor
 
+import android.content.Context
+import android.net.ConnectivityManager
 import android.util.Log
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -84,5 +86,23 @@ object NetworkUtils {
         val ipv4 = valid.firstOrNull { it is Inet4Address }
         val chosen = ipv4 ?: valid.firstOrNull() ?: return null
         return chosen.hostAddress?.substringBefore('%')
+    }
+
+    /**
+     * Returns the current active network's IPv4 default gateway (router) address, if available.
+     */
+    fun getDefaultGateway(context: Context): InetAddress? {
+        return try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return null
+            val linkProps = cm.getLinkProperties(network) ?: return null
+            val ipv4Route = linkProps.routes.firstOrNull {
+                it.isDefaultRoute && it.gateway is Inet4Address && !it.gateway!!.isAnyLocalAddress
+            }
+            ipv4Route?.gateway
+        } catch (e: Exception) {
+            Log.d(TAG, "Failed to resolve default gateway: ${e.message}")
+            null
+        }
     }
 }

@@ -1,0 +1,3 @@
+- Added periodic router keepalive pulse on the child device to prevent Wi-Fi sleep and stale mesh ARP tables overnight
+- Added direct unicast UDP discovery probes for recent/manual child IPs on mesh networks
+- Fixed button text wrapping on the Listen screen controls bar

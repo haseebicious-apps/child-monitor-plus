@@ -402,7 +402,7 @@ class MonitorService : Service() {
 
     private fun startUdpResponder() {
         stopUdpResponder()
-        val responder = UdpBeaconResponder {
+        val responder = UdpBeaconResponder(this) {
             UdpBeaconResponder.BeaconInfo(
                 childId = prefs.deviceId,
                 name = prefs.deviceName,

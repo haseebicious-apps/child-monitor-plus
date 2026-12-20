@@ -68,9 +68,18 @@ class DiscoverActivity : AppCompatActivity() {
         refreshParentNameSubtitle()
         parentDeviceNameSubtitle.setOnClickListener { showRenameDialog() }
 
-        scanner = ChildDeviceScanner(this) { devices ->
-            renderDiscoveredDevices(devices)
-        }
+        scanner = ChildDeviceScanner(
+            context = this,
+            unicastHintProvider = {
+                listOfNotNull(
+                    prefs.recentChild?.address?.takeIf { it.isNotBlank() },
+                    prefs.lastManualAddress.takeIf { it.isNotBlank() }
+                ).distinct()
+            },
+            onDevicesChanged = { devices ->
+                renderDiscoveredDevices(devices)
+            }
+        )
 
         findViewById<Button>(R.id.refreshButton).setOnClickListener {
             scanner.refresh()

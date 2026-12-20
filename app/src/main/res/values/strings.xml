@@ -79,6 +79,7 @@
     <string name="refresh">Refresh</string>
     <string name="recentDevicesTitle">Recent Child Device</string>
     <string name="reconnect">Reconnect</string>
+    <string name="retry">Retry</string>
     <string name="noDevicesFoundYet">Searching… Make sure the child device is on the same Wi-Fi and in Child Mode.</string>
     <string name="pinProtectedBadge">PIN</string>
     <string name="listenersCountBadge">%1$d listening</string>
