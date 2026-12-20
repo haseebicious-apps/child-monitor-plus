@@ -326,6 +326,7 @@ class ChildCameraStreamer(
             chosenChars = cameraManager.getCameraCharacteristics(chosenId)
         }
 
+        val resolvedId = chosenId ?: return null
         val chars = chosenChars ?: return null
         val actualLens = chars.get(CameraCharacteristics.LENS_FACING)
         val actualFacing = if (actualLens == CameraCharacteristics.LENS_FACING_FRONT) {
@@ -345,7 +346,7 @@ class ChildCameraStreamer(
             ?: sizes.minByOrNull { it.width * it.height }
             ?: Size(640, 480)
 
-        return CameraSelection(chosenId, actualFacing, orientation, preferred)
+        return CameraSelection(resolvedId, actualFacing, orientation, preferred)
     }
 
     private fun encodeImageToJpeg(image: Image): ByteArray? {
