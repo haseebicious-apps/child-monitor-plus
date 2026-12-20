@@ -5,6 +5,8 @@
 <li>Reliable local discovery combining active UDP LAN probes with Android NsdManager mDNS, plus one-tap reconnect to your recent child device.</li>
 <li>Multiple parents can listen at the same time, with live indicators showing who else is connected.</li>
 <li>Parent-to-parent walkie-talkie (Hold to Talk) and full-duplex call with echo cancellation, mixed smoothly alongside the baby audio while the child device stays silent.</li>
+<li>Optional remote camera viewing: parents can turn on video on demand alongside audio and flip remotely between back and front cameras (camera stays off until requested).</li>
+<li>Loud repeating disconnect safety alarm with vibration if audio stops arriving unexpectedly.</li>
 <li>Optional 4-digit PIN protection on the child device with HMAC-SHA256 verification, remembered parent devices, and per-device revocation.</li>
 <li>Overnight screen-off reliability with wake/Wi-Fi locks, keepalive heartbeats, and automatic reconnect after brief Wi-Fi drops.</li>
 <li>System, Light, and Dark themes, with an option to keep Child Mode always dark.</li>

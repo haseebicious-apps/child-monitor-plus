@@ -26,6 +26,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.IBinder
@@ -38,6 +39,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -63,6 +65,7 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var connectedTo: TextView
     private lateinit var connectedAddress: TextView
     private lateinit var textStatus: TextView
+    private lateinit var alarmBannerCard: View
     private lateinit var incomingSpeakerBanner: View
     private lateinit var incomingSpeakerText: TextView
     private lateinit var callBannerCard: View
@@ -76,9 +79,18 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var talkToAllButton: Button
     private lateinit var onlyYouText: TextView
     private lateinit var disconnectReasonText: TextView
+    private lateinit var cameraControlsRow: View
+    private lateinit var cameraToggleButton: Button
+    private lateinit var cameraFlipButton: Button
+    private lateinit var remoteVideoContainer: View
+    private lateinit var remoteVideoView: ImageView
+    private lateinit var waitingForVideoText: View
     private lateinit var volumeView: VolumeView
     private lateinit var muteButton: Button
     private lateinit var reconnectButton: Button
+
+    private var currentVideoBitmap: Bitmap? = null
+    private var lastVideoVisible: Boolean = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -86,6 +98,7 @@ class ListenActivity : AppCompatActivity() {
             listenService = service
             volumeView.volumeHistory = service.volumeHistory
             service.onVolumeUpdate = { volumeView.postInvalidate() }
+            service.onVideoFrame = { bmp -> displayVideoFrame(bmp) }
             service.onEventMessage = { msg ->
                 Toast.makeText(this@ListenActivity, msg, Toast.LENGTH_SHORT).show()
             }
@@ -106,6 +119,7 @@ class ListenActivity : AppCompatActivity() {
         connectedTo = findViewById(R.id.connectedTo)
         connectedAddress = findViewById(R.id.connectedAddress)
         textStatus = findViewById(R.id.textStatus)
+        alarmBannerCard = findViewById(R.id.alarmBannerCard)
         incomingSpeakerBanner = findViewById(R.id.incomingSpeakerBanner)
         incomingSpeakerText = findViewById(R.id.incomingSpeakerText)
         callBannerCard = findViewById(R.id.callBannerCard)
@@ -119,9 +133,27 @@ class ListenActivity : AppCompatActivity() {
         talkToAllButton = findViewById(R.id.talkToAllButton)
         onlyYouText = findViewById(R.id.onlyYouText)
         disconnectReasonText = findViewById(R.id.disconnectReasonText)
+        cameraControlsRow = findViewById(R.id.cameraControlsRow)
+        cameraToggleButton = findViewById(R.id.cameraToggleButton)
+        cameraFlipButton = findViewById(R.id.cameraFlipButton)
+        remoteVideoContainer = findViewById(R.id.remoteVideoContainer)
+        remoteVideoView = findViewById(R.id.remoteVideoView)
+        waitingForVideoText = findViewById(R.id.waitingForVideoText)
         volumeView = findViewById(R.id.volume)
         muteButton = findViewById(R.id.muteButton)
         reconnectButton = findViewById(R.id.reconnectButton)
+
+        findViewById<Button>(R.id.silenceAlarmButton).setOnClickListener {
+            listenService?.silenceAlarm()
+        }
+
+        cameraToggleButton.setOnClickListener {
+            listenService?.toggleRemoteCamera()
+        }
+
+        cameraFlipButton.setOnClickListener {
+            listenService?.flipRemoteCamera()
+        }
 
         muteButton.setOnClickListener {
             listenService?.toggleMute()
@@ -187,9 +219,11 @@ class ListenActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         dismissPinDialog()
+        clearVideoBitmap()
         listenService?.stopPtt()
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
+        listenService?.onVideoFrame = null
         listenService?.onEventMessage = null
         if (isBound) {
             try {
@@ -294,10 +328,12 @@ class ListenActivity : AppCompatActivity() {
 
     private fun stopServiceAndFinish() {
         dismissPinDialog()
+        clearVideoBitmap()
         listenService?.endCall()
         listenService?.stopPtt()
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
+        listenService?.onVideoFrame = null
         listenService?.onEventMessage = null
         if (isBound) {
             try {
@@ -319,6 +355,7 @@ class ListenActivity : AppCompatActivity() {
         }
 
         muteButton.setText(if (state.isMuted) R.string.unmute else R.string.mute)
+        alarmBannerCard.visibility = if (state.isAlarmActive) View.VISIBLE else View.GONE
 
         when (state.status) {
             ListenService.Status.CONNECTING -> {
@@ -366,6 +403,7 @@ class ListenActivity : AppCompatActivity() {
                 renderIncomingSpeakers(state)
                 renderCallBanner(state)
                 renderOtherParents(state)
+                renderCameraUi(state)
             }
 
             ListenService.Status.RECONNECTING -> {
@@ -399,6 +437,68 @@ class ListenActivity : AppCompatActivity() {
         incomingSpeakerBanner.visibility = View.GONE
         callBannerCard.visibility = View.GONE
         otherListenersCard.visibility = View.GONE
+        cameraControlsRow.visibility = View.GONE
+        setVideoVisible(false)
+    }
+
+    private fun renderCameraUi(state: ListenService.ListenState) {
+        cameraControlsRow.visibility = View.VISIBLE
+        cameraToggleButton.setText(if (state.videoEnabled) R.string.cameraOff else R.string.cameraOn)
+        cameraToggleButton.alpha = if (state.cameraAvailable || state.videoEnabled) 1.0f else 0.55f
+
+        if (state.videoEnabled && state.cameraAvailable) {
+            cameraFlipButton.visibility = View.VISIBLE
+            val nextLabel = if (state.cameraFacing == Protocol.CAMERA_BACK) {
+                getString(R.string.cameraFront)
+            } else {
+                getString(R.string.cameraBack)
+            }
+            cameraFlipButton.text = "${getString(R.string.flipCamera)} ($nextLabel)"
+            setVideoVisible(true)
+        } else {
+            cameraFlipButton.visibility = View.GONE
+            setVideoVisible(false)
+        }
+    }
+
+    private fun setVideoVisible(visible: Boolean) {
+        if (visible == lastVideoVisible) return
+        lastVideoVisible = visible
+        val lp = volumeView.layoutParams as LinearLayout.LayoutParams
+        if (visible) {
+            remoteVideoContainer.visibility = View.VISIBLE
+            waitingForVideoText.visibility = View.VISIBLE
+            lp.height = (72 * resources.displayMetrics.density).toInt()
+            lp.weight = 0f
+        } else {
+            remoteVideoContainer.visibility = View.GONE
+            clearVideoBitmap()
+            lp.height = 0
+            lp.weight = 1f
+        }
+        volumeView.layoutParams = lp
+    }
+
+    private fun displayVideoFrame(bitmap: Bitmap) {
+        if (!lastVideoVisible || isFinishing || isDestroyed) {
+            bitmap.recycle()
+            return
+        }
+        waitingForVideoText.visibility = View.GONE
+        val prev = currentVideoBitmap
+        currentVideoBitmap = bitmap
+        remoteVideoView.setImageBitmap(bitmap)
+        if (prev != null && prev !== bitmap && !prev.isRecycled) {
+            prev.recycle()
+        }
+    }
+
+    private fun clearVideoBitmap() {
+        remoteVideoView.setImageDrawable(null)
+        currentVideoBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+        currentVideoBitmap = null
     }
 
     private fun renderIncomingSpeakers(state: ListenService.ListenState) {

@@ -72,6 +72,14 @@ object Protocol {
     const val CALL_CANCEL = "CANCEL"
     const val CALL_END = "END"
 
+    // Remote camera video frames (Child <-> Parent)
+    const val FRAME_VIDEO: Byte = 0x30
+    const val FRAME_VIDEO_CONTROL: Byte = 0x31
+    const val FRAME_VIDEO_STATE: Byte = 0x32
+
+    const val CAMERA_BACK = "back"
+    const val CAMERA_FRONT = "front"
+
     // Auth result statuses
     const val STATUS_OK = "OK"
     const val STATUS_PIN_REQUIRED = "PIN_REQUIRED"
@@ -91,7 +99,10 @@ object Protocol {
         val childName: String,
         val pinRequired: Boolean,
         val nonce: String,
-        val sampleRate: Int
+        val sampleRate: Int,
+        val cameraAvailable: Boolean = false,
+        val cameraActive: Boolean = false,
+        val cameraFacing: String = CAMERA_BACK
     ) {
         fun toJsonBytes(): ByteArray {
             val obj = JSONObject()
@@ -100,6 +111,9 @@ object Protocol {
                 .put("pinRequired", pinRequired)
                 .put("nonce", nonce)
                 .put("sampleRate", sampleRate)
+                .put("cameraAvailable", cameraAvailable)
+                .put("cameraActive", cameraActive)
+                .put("cameraFacing", cameraFacing)
             return obj.toString().toByteArray(Charsets.UTF_8)
         }
 
@@ -111,7 +125,10 @@ object Protocol {
                     childName = obj.optString("childName", "Child Device"),
                     pinRequired = obj.optBoolean("pinRequired", false),
                     nonce = obj.optString("nonce", ""),
-                    sampleRate = obj.optInt("sampleRate", AudioCodecDefines.FREQUENCY)
+                    sampleRate = obj.optInt("sampleRate", AudioCodecDefines.FREQUENCY),
+                    cameraAvailable = obj.optBoolean("cameraAvailable", false),
+                    cameraActive = obj.optBoolean("cameraActive", false),
+                    cameraFacing = obj.optString("cameraFacing", CAMERA_BACK)
                 )
             }
         }
@@ -319,6 +336,82 @@ object Protocol {
             peerId = obj.optString("fromId", ""),
             peerName = obj.optString("fromName", "Parent"),
             action = obj.optString("action", "")
+        )
+    }
+
+    // --- Remote Camera Video Helpers ---
+
+    data class VideoControlMsg(
+        val enabled: Boolean,
+        val facing: String = CAMERA_BACK
+    )
+
+    data class VideoStateMsg(
+        val available: Boolean,
+        val active: Boolean,
+        val facing: String = CAMERA_BACK,
+        val error: String? = null
+    )
+
+    data class DecodedVideoFrame(
+        val rotationDegrees: Int,
+        val isFront: Boolean,
+        val jpegBytes: ByteArray
+    )
+
+    fun encodeVideoFrame(rotationDegrees: Int, isFront: Boolean, jpegBytes: ByteArray): ByteArray {
+        val rotCode = ((rotationDegrees % 360 + 360) % 360) / 90
+        val out = ByteArray(2 + jpegBytes.size)
+        out[0] = (rotCode and 0x03).toByte()
+        out[1] = if (isFront) 1 else 0
+        System.arraycopy(jpegBytes, 0, out, 2, jpegBytes.size)
+        return out
+    }
+
+    fun decodeVideoFrame(payload: ByteArray): DecodedVideoFrame? {
+        if (payload.size <= 2) return null
+        val rotationDegrees = (payload[0].toInt() and 0x03) * 90
+        val isFront = payload[1].toInt() != 0
+        val jpeg = payload.copyOfRange(2, payload.size)
+        return DecodedVideoFrame(rotationDegrees, isFront, jpeg)
+    }
+
+    fun encodeVideoControl(enabled: Boolean, facing: String): ByteArray {
+        return JSONObject()
+            .put("enabled", enabled)
+            .put("facing", facing)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeVideoControl(bytes: ByteArray): VideoControlMsg {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        val facing = obj.optString("facing", CAMERA_BACK)
+        return VideoControlMsg(
+            enabled = obj.optBoolean("enabled", false),
+            facing = if (facing == CAMERA_FRONT) CAMERA_FRONT else CAMERA_BACK
+        )
+    }
+
+    fun encodeVideoState(state: VideoStateMsg): ByteArray {
+        val obj = JSONObject()
+            .put("available", state.available)
+            .put("active", state.active)
+            .put("facing", state.facing)
+        if (!state.error.isNullOrBlank()) {
+            obj.put("error", state.error)
+        }
+        return obj.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeVideoState(bytes: ByteArray): VideoStateMsg {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        val facing = obj.optString("facing", CAMERA_BACK)
+        return VideoStateMsg(
+            available = obj.optBoolean("available", false),
+            active = obj.optBoolean("active", false),
+            facing = if (facing == CAMERA_FRONT) CAMERA_FRONT else CAMERA_BACK,
+            error = obj.optString("error", "").ifBlank { null }
         )
     }
 

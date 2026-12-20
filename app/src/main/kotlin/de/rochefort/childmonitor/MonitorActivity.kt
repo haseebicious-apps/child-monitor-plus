@@ -19,10 +19,12 @@
  */
 package de.rochefort.childmonitor
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -43,8 +45,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 
 class MonitorActivity : AppCompatActivity() {
 
@@ -67,6 +71,9 @@ class MonitorActivity : AppCompatActivity() {
     private lateinit var addressText: TextView
     private lateinit var portText: TextView
     private lateinit var batteryHintContainer: View
+    private lateinit var remoteCameraSwitch: MaterialSwitch
+    private lateinit var cameraStatusText: TextView
+    private var updatingCameraSwitch = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -102,6 +109,34 @@ class MonitorActivity : AppCompatActivity() {
         addressText = findViewById(R.id.address)
         portText = findViewById(R.id.port)
         batteryHintContainer = findViewById(R.id.batteryHintContainer)
+        remoteCameraSwitch = findViewById(R.id.remoteCameraSwitch)
+        cameraStatusText = findViewById(R.id.cameraStatusText)
+
+        remoteCameraSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingCameraSwitch) return@setOnCheckedChangeListener
+            if (isChecked) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED
+                ) {
+                    prefs.remoteCameraEnabled = true
+                    monitorService?.onSettingsChanged()
+                    updateCameraUi(monitorService?.getCurrentState())
+                } else {
+                    updatingCameraSwitch = true
+                    remoteCameraSwitch.isChecked = false
+                    updatingCameraSwitch = false
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.CAMERA),
+                        REQ_CAMERA_PERMISSION
+                    )
+                }
+            } else {
+                prefs.remoteCameraEnabled = false
+                monitorService?.onSettingsChanged()
+                updateCameraUi(monitorService?.getCurrentState())
+            }
+        }
 
         setPinButton.setOnClickListener { showSetPinDialog() }
         toggleShowPinButton.setOnClickListener {
@@ -140,8 +175,29 @@ class MonitorActivity : AppCompatActivity() {
         })
 
         updatePinUi()
+        updateCameraUi(null)
         updateBatteryHint()
         startAndBindService()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA_PERMISSION) {
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                prefs.remoteCameraEnabled = true
+                monitorService?.onSettingsChanged()
+                updateCameraUi(monitorService?.getCurrentState())
+            } else {
+                Toast.makeText(this, R.string.cameraPermissionRequired, Toast.LENGTH_LONG).show()
+                updateCameraUi(monitorService?.getCurrentState())
+            }
+        }
     }
 
     override fun onResume() {
@@ -211,6 +267,7 @@ class MonitorActivity : AppCompatActivity() {
         }
 
         updatePinUi()
+        updateCameraUi(state)
         renderTrustedParents(state.trustedParents)
 
         if (state.addresses.isEmpty()) {
@@ -219,6 +276,37 @@ class MonitorActivity : AppCompatActivity() {
             addressText.text = state.addresses.joinToString("\n") { "${it.hostAddress} (${it.interfaceName})" }
         }
         portText.text = "${getString(R.string.portTitle)}: ${state.port}"
+    }
+
+    private fun updateCameraUi(state: MonitorService.MonitorState?) {
+        val hasPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val allowed = prefs.remoteCameraEnabled && hasPerm
+        updatingCameraSwitch = true
+        remoteCameraSwitch.isChecked = allowed
+        updatingCameraSwitch = false
+
+        when {
+            !allowed -> {
+                cameraStatusText.setText(R.string.cameraDisabledStatus)
+                cameraStatusText.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            }
+
+            state?.cameraActive == true -> {
+                val facingLabel = if (state.cameraFacing == Protocol.CAMERA_FRONT) {
+                    getString(R.string.cameraFront)
+                } else {
+                    getString(R.string.cameraBack)
+                }
+                cameraStatusText.text = getString(R.string.cameraActiveStatus, facingLabel)
+                cameraStatusText.setTextColor(ContextCompat.getColor(this, R.color.status_live))
+            }
+
+            else -> {
+                cameraStatusText.setText(R.string.cameraStandbyStatus)
+                cameraStatusText.setTextColor(ContextCompat.getColor(this, R.color.accent_primary))
+            }
+        }
     }
 
     private fun updatePinUi() {
@@ -334,5 +422,6 @@ class MonitorActivity : AppCompatActivity() {
 
     companion object {
         const val TAG = "MonitorActivity"
+        private const val REQ_CAMERA_PERMISSION = 3001
     }
 }

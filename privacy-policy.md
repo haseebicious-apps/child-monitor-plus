@@ -11,8 +11,9 @@ Child Monitor Plus is a local-network baby monitor for Android.
 ## Permissions
 
 - **Microphone (`RECORD_AUDIO`):** Used on the child device to stream room audio to paired parent devices, and optionally on parent devices when you press Hold to Talk or accept a parent-to-parent call.
-- **Wi-Fi / Network & Multicast (`INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`):** Used to discover devices and stream audio on your local network.
-- **Notifications (`POST_NOTIFICATIONS`) & Foreground Service / Wake Lock (`FOREGROUND_SERVICE*`, `WAKE_LOCK`):** Used to keep monitoring reliable in the background when the screen is off and to show active connection status.
+- **Camera (`CAMERA`):** Optional on the child device only when you explicitly enable Remote Camera, allowing paired parents to view live video and switch between back and front cameras on demand.
+- **Wi-Fi / Network & Multicast (`INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`):** Used to discover devices and stream audio/video on your local network.
+- **Notifications, Vibration & Foreground Service (`POST_NOTIFICATIONS`, `VIBRATE`, `FOREGROUND_SERVICE*`, `WAKE_LOCK`):** Used to keep monitoring reliable in the background when the screen is off and to alert you if the connection drops.
 
 ## Security Note
 

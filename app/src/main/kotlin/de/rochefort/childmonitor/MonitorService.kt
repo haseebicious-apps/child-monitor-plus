@@ -19,6 +19,7 @@
  */
 package de.rochefort.childmonitor
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -27,6 +28,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -46,6 +48,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -60,6 +63,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MonitorService : Service() {
 
@@ -71,6 +75,9 @@ class MonitorService : Service() {
         val activeListeners: List<Protocol.ListenerInfo>,
         val pinEnabled: Boolean,
         val trustedParents: List<TrustedParent>,
+        val cameraAllowed: Boolean = false,
+        val cameraActive: Boolean = false,
+        val cameraFacing: String = Protocol.CAMERA_BACK,
         val errorMessage: String? = null
     )
 
@@ -101,6 +108,8 @@ class MonitorService : Service() {
     private var mdnsRetryCount = 0
 
     private val activeClients = ConcurrentHashMap<String, ClientSession>()
+    private val videoWatchers = ConcurrentHashMap<String, Boolean>()
+    private lateinit var cameraStreamer: ChildCameraStreamer
     private val audioLock = Any()
     private val audioRunning = AtomicBoolean(false)
     private var audioThread: Thread? = null
@@ -122,6 +131,27 @@ class MonitorService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        cameraStreamer = ChildCameraStreamer(
+            context = this,
+            onFrame = { rot, isFront, jpeg ->
+                if (videoWatchers.isEmpty()) return@ChildCameraStreamer
+                val frame = Protocol.Frame(
+                    Protocol.FRAME_VIDEO,
+                    Protocol.encodeVideoFrame(rot, isFront, jpeg)
+                )
+                for (watcherId in videoWatchers.keys) {
+                    activeClients[watcherId]?.offerLatestVideo(frame)
+                }
+            },
+            onStateChanged = { active, facing, error ->
+                if (!active) {
+                    videoWatchers.clear()
+                }
+                broadcastVideoState(error)
+                updateNotification()
+                emitState()
+            }
+        )
         createNotificationChannel()
     }
 
@@ -132,13 +162,7 @@ class MonitorService : Service() {
             return START_NOT_STICKY
         }
 
-        val notification = buildNotification()
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        startOrUpdateForeground()
 
         if (serviceRunning.compareAndSet(false, true)) {
             acquireLocks()
@@ -147,6 +171,33 @@ class MonitorService : Service() {
         }
         emitState()
         return START_STICKY
+    }
+
+    private fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun isCameraAllowed(): Boolean {
+        return prefs.remoteCameraEnabled && hasCameraPermission() && cameraStreamer.hasCameraHardware()
+    }
+
+    fun startOrUpdateForeground() {
+        val notification = buildNotification()
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (isCameraAllowed()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        } else {
+            0
+        }
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        } catch (e: Exception) {
+            Log.w(TAG, "startForeground update warning: ${e.message}")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -172,6 +223,8 @@ class MonitorService : Service() {
             client.close()
         }
         activeClients.clear()
+        videoWatchers.clear()
+        cameraStreamer.stop()
         stopAudioCapture()
         releaseLocks()
 
@@ -189,12 +242,15 @@ class MonitorService : Service() {
             activeListeners = getListenerInfoList(),
             pinEnabled = prefs.isPinEnabled(),
             trustedParents = prefs.getTrustedParents(),
+            cameraAllowed = isCameraAllowed(),
+            cameraActive = cameraStreamer.isActive(),
+            cameraFacing = cameraStreamer.currentFacing,
             errorMessage = lastError
         )
     }
 
     /**
-     * Called by MonitorActivity whenever PIN, device name, or trusted device list changes.
+     * Called by MonitorActivity whenever PIN, device name, remote camera setting, or trusted list changes.
      */
     fun onSettingsChanged(revokedClientId: String? = null, revokeAll: Boolean = false) {
         if (revokeAll) {
@@ -204,7 +260,13 @@ class MonitorService : Service() {
         } else if (!revokedClientId.isNullOrBlank()) {
             activeClients[revokedClientId]?.close()
         }
+        if (!isCameraAllowed()) {
+            videoWatchers.clear()
+            cameraStreamer.stop()
+        }
         if (serviceRunning.get()) {
+            startOrUpdateForeground()
+            broadcastVideoState(null)
             udpResponder?.broadcastNow()
             reregisterMdnsService()
         }
@@ -512,7 +574,10 @@ class MonitorService : Service() {
                 childName = prefs.deviceName,
                 pinRequired = pin != null,
                 nonce = nonce,
-                sampleRate = AudioCodecDefines.FREQUENCY
+                sampleRate = AudioCodecDefines.FREQUENCY,
+                cameraAvailable = isCameraAllowed(),
+                cameraActive = cameraStreamer.isActive(),
+                cameraFacing = cameraStreamer.currentFacing
             )
             Protocol.writeFrame(output, Protocol.FRAME_SERVER_HELLO, hello.toJsonBytes())
 
@@ -739,6 +804,7 @@ class MonitorService : Service() {
     ) {
         private val closed = AtomicBoolean(false)
         private val queue = ArrayBlockingQueue<Protocol.Frame>(AUDIO_QUEUE_CAPACITY)
+        private val latestVideoFrame = AtomicReference<Protocol.Frame?>(null)
         private var writerThread: Thread? = null
 
         fun enqueueAudio(frame: Protocol.Frame) {
@@ -757,15 +823,37 @@ class MonitorService : Service() {
             }
         }
 
+        fun offerLatestVideo(frame: Protocol.Frame) {
+            if (closed.get()) return
+            latestVideoFrame.set(frame)
+            if (queue.isEmpty()) {
+                queue.offer(VIDEO_WAKE_SENTINEL)
+            }
+        }
+
         fun startAndRun() {
             val wt = Thread({
                 try {
                     while (!closed.get() && serviceRunning.get()) {
                         val frame = queue.poll(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
                         if (frame != null) {
-                            Protocol.writeFrame(output, frame.type, frame.payload)
+                            if (frame !== VIDEO_WAKE_SENTINEL) {
+                                Protocol.writeFrame(output, frame.type, frame.payload)
+                            }
+                            // Only send the latest video frame when no higher-priority audio/control frames wait
+                            if (queue.isEmpty()) {
+                                val vFrame = latestVideoFrame.getAndSet(null)
+                                if (vFrame != null) {
+                                    Protocol.writeFrame(output, vFrame.type, vFrame.payload)
+                                }
+                            }
                         } else {
-                            Protocol.writeFrame(output, Protocol.FRAME_PING, Protocol.EMPTY_PAYLOAD)
+                            val vFrame = latestVideoFrame.getAndSet(null)
+                            if (vFrame != null) {
+                                Protocol.writeFrame(output, vFrame.type, vFrame.payload)
+                            } else {
+                                Protocol.writeFrame(output, Protocol.FRAME_PING, Protocol.EMPTY_PAYLOAD)
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -779,7 +867,7 @@ class MonitorService : Service() {
             writerThread = wt
             wt.start()
 
-            // Current thread becomes reader thread to process PING/PONG, intercom relay, and detect disconnects
+            // Current thread becomes reader thread to process PING/PONG, intercom relay, video control, and disconnects
             try {
                 while (!closed.get() && serviceRunning.get()) {
                     val incoming = Protocol.readFrame(input) ?: break
@@ -799,6 +887,10 @@ class MonitorService : Service() {
                         Protocol.FRAME_CALL_SIGNAL -> {
                             relayCallSignal(clientId, deviceName, incoming.payload)
                         }
+
+                        Protocol.FRAME_VIDEO_CONTROL -> {
+                            handleVideoControl(clientId, incoming.payload)
+                        }
                     }
                 }
             } catch (_: SocketTimeoutException) {
@@ -816,11 +908,63 @@ class MonitorService : Service() {
             if (!closed.compareAndSet(false, true)) return
             writerThread?.interrupt()
             try { socket.close() } catch (_: Exception) {}
+            videoWatchers.remove(clientId)
+            if (videoWatchers.isEmpty()) {
+                cameraStreamer.stop()
+            }
             val removed = activeClients.remove(clientId, this)
             if (removed && !skipCleanupBroadcast) {
                 Log.i(TAG, "Client '$deviceName' removed (${activeClients.size} remaining)")
                 onClientListChanged()
             }
+        }
+    }
+
+    // --- Remote Camera Control ---
+
+    private fun handleVideoControl(clientId: String, payload: ByteArray) {
+        try {
+            val ctrl = Protocol.decodeVideoControl(payload)
+            if (ctrl.enabled) {
+                if (!isCameraAllowed()) {
+                    val errState = Protocol.VideoStateMsg(
+                        available = false,
+                        active = false,
+                        facing = cameraStreamer.currentFacing,
+                        error = getString(R.string.cameraNotEnabledOnChild)
+                    )
+                    activeClients[clientId]?.enqueueControl(
+                        Protocol.Frame(Protocol.FRAME_VIDEO_STATE, Protocol.encodeVideoState(errState))
+                    )
+                    return
+                }
+                videoWatchers[clientId] = true
+                cameraStreamer.start(ctrl.facing)
+                broadcastVideoState(null)
+                emitState()
+            } else {
+                videoWatchers.remove(clientId)
+                if (videoWatchers.isEmpty()) {
+                    cameraStreamer.stop()
+                }
+                broadcastVideoState(null)
+                emitState()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to handle video control", e)
+        }
+    }
+
+    private fun broadcastVideoState(error: String?) {
+        val stateMsg = Protocol.VideoStateMsg(
+            available = isCameraAllowed(),
+            active = cameraStreamer.isActive(),
+            facing = cameraStreamer.currentFacing,
+            error = error
+        )
+        val frame = Protocol.Frame(Protocol.FRAME_VIDEO_STATE, Protocol.encodeVideoState(stateMsg))
+        for (client in activeClients.values) {
+            client.enqueueControl(frame)
         }
     }
 
@@ -948,5 +1092,6 @@ class MonitorService : Service() {
         private const val PING_INTERVAL_MS = 3_000L
         private const val MAX_PIN_ATTEMPTS = 5
         private const val PIN_LOCKOUT_MS = 30_000L
+        private val VIDEO_WAKE_SENTINEL = Protocol.Frame(0x7F, Protocol.EMPTY_PAYLOAD)
     }
 }

@@ -220,6 +220,10 @@ class DevicePrefs(context: Context) {
         get() = prefs.getBoolean(KEY_CHILD_ALWAYS_DARK, true)
         set(value) = prefs.edit().putBoolean(KEY_CHILD_ALWAYS_DARK, value).apply()
 
+    var remoteCameraEnabled: Boolean
+        get() = prefs.getBoolean(KEY_REMOTE_CAMERA_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_REMOTE_CAMERA_ENABLED, value).apply()
+
     fun themeModeToNightMode(): Int {
         return when (themeMode) {
             THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
@@ -240,6 +244,7 @@ class DevicePrefs(context: Context) {
         private const val KEY_MANUAL_PORT = "manual_port"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_CHILD_ALWAYS_DARK = "child_always_dark"
+        private const val KEY_REMOTE_CAMERA_ENABLED = "remote_camera_enabled"
 
         const val THEME_SYSTEM = "system"
         const val THEME_LIGHT = "light"

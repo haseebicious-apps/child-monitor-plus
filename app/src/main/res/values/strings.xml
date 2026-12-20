@@ -151,4 +151,25 @@
     <string name="installPermissionTitle">Allow App Installs</string>
     <string name="installPermissionMessage">Allow Child Monitor Plus to install updates in Android settings, then tap Download &amp; Install again.</string>
     <string name="openSettings">Open Settings</string>
+
+    <!-- Disconnect safety alarm -->
+    <string name="disconnectAlarmTitle">Audio connection lost!</string>
+    <string name="silenceAlarm">Silence Alarm</string>
+    <string name="alarmEnabledHint">Disconnect alarm active</string>
+
+    <!-- Remote camera & flip -->
+    <string name="remoteCameraTitle">Remote Camera</string>
+    <string name="allowRemoteCamera">Allow parents to turn on camera remotely</string>
+    <string name="remoteCameraDesc">Camera stays off until a parent requests video. Parents can flip between back and front cameras.</string>
+    <string name="cameraActiveStatus">Camera live (%1$s)</string>
+    <string name="cameraStandbyStatus">Camera ready (off until requested)</string>
+    <string name="cameraDisabledStatus">Remote camera is disabled</string>
+    <string name="cameraPermissionRequired">Camera permission is required to enable remote video.</string>
+    <string name="cameraOn">Camera On</string>
+    <string name="cameraOff">Camera Off</string>
+    <string name="flipCamera">Flip Camera</string>
+    <string name="cameraBack">Back</string>
+    <string name="cameraFront">Front</string>
+    <string name="cameraNotEnabledOnChild">Enable Remote Camera on the child device first.</string>
+    <string name="waitingForVideo">Starting camera…</string>
 </resources>

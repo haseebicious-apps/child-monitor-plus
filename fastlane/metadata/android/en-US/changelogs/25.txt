@@ -1,0 +1,2 @@
+- Added loud repeating triple-beep disconnect safety alarm (with audio stall watchdog, vibration, and Silence Alarm button)
+- Added optional Remote Camera on the child device so parents can turn video on/off remotely alongside audio and flip between back and front cameras

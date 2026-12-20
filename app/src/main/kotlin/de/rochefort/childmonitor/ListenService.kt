@@ -30,6 +30,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -49,6 +52,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -104,7 +110,11 @@ class ListenService : Service() {
         val disconnectReason: String? = null,
         val pttTargetId: String? = null,
         val incomingSpeakers: Map<String, String> = emptyMap(),
-        val callState: CallState = CallState()
+        val callState: CallState = CallState(),
+        val isAlarmActive: Boolean = false,
+        val cameraAvailable: Boolean = false,
+        val videoEnabled: Boolean = false,
+        val cameraFacing: String = Protocol.CAMERA_BACK
     )
 
     private val binder: IBinder = ListenBinder()
@@ -138,6 +148,19 @@ class ListenService : Service() {
     @Volatile
     private var micTargetId: String? = null
 
+    // Disconnect safety alarm (loud repeating BEEP-BEEP-BEEP)
+    private val alarmRunning = AtomicBoolean(false)
+    @Volatile
+    private var alarmSilencedForOutage = false
+    private var alarmThread: Thread? = null
+
+    // Remote camera video preference for this session
+    private val wantVideo = AtomicBoolean(false)
+    @Volatile
+    private var desiredCameraFacing: String = Protocol.CAMERA_BACK
+    @Volatile
+    private var lastAudioReceivedMs: Long = 0L
+
     @Volatile
     private var currentState = ListenState(
         status = Status.DISCONNECTED,
@@ -163,6 +186,7 @@ class ListenService : Service() {
 
     var onVolumeUpdate: (() -> Unit)? = null
     var onEventMessage: ((String) -> Unit)? = null
+    var onVideoFrame: ((Bitmap) -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -230,6 +254,49 @@ class ListenService : Service() {
         muted.set(nowMuted)
         updateState(currentState.copy(isMuted = nowMuted))
         return nowMuted
+    }
+
+    fun silenceAlarm() {
+        alarmSilencedForOutage = true
+        stopDisconnectAlarm()
+    }
+
+    // --- Remote Camera Controls ---
+
+    fun toggleRemoteCamera() {
+        val s = currentState
+        if (s.status != Status.LISTENING) return
+        if (!s.cameraAvailable && !wantVideo.get()) {
+            emitEventMessage(getString(R.string.cameraNotEnabledOnChild))
+            return
+        }
+        val nextEnabled = !wantVideo.get()
+        wantVideo.set(nextEnabled)
+        updateState(s.copy(videoEnabled = nextEnabled))
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_VIDEO_CONTROL,
+                Protocol.encodeVideoControl(nextEnabled, desiredCameraFacing)
+            )
+        )
+    }
+
+    fun flipRemoteCamera() {
+        val s = currentState
+        if (s.status != Status.LISTENING || !wantVideo.get()) return
+        val nextFacing = if (desiredCameraFacing == Protocol.CAMERA_BACK) {
+            Protocol.CAMERA_FRONT
+        } else {
+            Protocol.CAMERA_BACK
+        }
+        desiredCameraFacing = nextFacing
+        updateState(s.copy(cameraFacing = nextFacing))
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_VIDEO_CONTROL,
+                Protocol.encodeVideoControl(true, nextFacing)
+            )
+        )
     }
 
     // --- Parent-to-Parent Walkie-Talkie (PTT) Controls ---
@@ -511,7 +578,9 @@ class ListenService : Service() {
     // --- Session & Connection Management ---
 
     private fun stopCurrentSession() {
+        stopDisconnectAlarm()
         stopIntercomMic()
+        wantVideo.set(false)
         notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
         sessionGen.incrementAndGet()
         synchronized(reconnectWakeLockObj) {
@@ -572,11 +641,11 @@ class ListenService : Service() {
     ) {
         var everConnected = false
         var attempt = 0
-        var alertPlayedForOutage = false
         var outageStartMs = 0L
         var pendingPin = initialPin
         var knownName = initialName
         var knownChildId = initialChildId
+        alarmSilencedForOutage = false
 
         while (sessionGen.get() == gen && !Thread.currentThread().isInterrupted) {
             attempt++
@@ -588,7 +657,8 @@ class ListenService : Service() {
                     disconnectReason = null,
                     pttTargetId = null,
                     incomingSpeakers = emptyMap(),
-                    callState = CallState()
+                    callState = CallState(),
+                    isAlarmActive = alarmRunning.get()
                 )
             )
 
@@ -604,9 +674,10 @@ class ListenService : Service() {
                 onConnected = {
                     everConnected = true
                     attempt = 0
-                    alertPlayedForOutage = false
                     outageStartMs = 0L
                     pendingPin = null
+                    alarmSilencedForOutage = false
+                    stopDisconnectAlarm()
                 }
             )
 
@@ -618,6 +689,7 @@ class ListenService : Service() {
 
             when (outcome) {
                 is AttemptOutcome.PinRequired -> {
+                    stopDisconnectAlarm()
                     updateState(
                         currentState.copy(
                             status = Status.PIN_REQUIRED,
@@ -629,14 +701,15 @@ class ListenService : Service() {
                             retryAfterSec = outcome.retryAfterSec,
                             pttTargetId = null,
                             incomingSpeakers = emptyMap(),
-                            callState = CallState()
+                            callState = CallState(),
+                            isAlarmActive = false
                         )
                     )
                     return
                 }
 
                 is AttemptOutcome.ProtocolMismatch -> {
-                    playAlert()
+                    startDisconnectAlarm()
                     updateState(
                         currentState.copy(
                             status = Status.DISCONNECTED,
@@ -645,7 +718,8 @@ class ListenService : Service() {
                             disconnectReason = outcome.reason,
                             pttTargetId = null,
                             incomingSpeakers = emptyMap(),
-                            callState = CallState()
+                            callState = CallState(),
+                            isAlarmActive = alarmRunning.get()
                         )
                     )
                     return
@@ -654,7 +728,7 @@ class ListenService : Service() {
                 is AttemptOutcome.ConnectionError -> {
                     Log.w(TAG, "Connection attempt #$attempt failed: ${outcome.reason}")
                     if (!everConnected && attempt >= MAX_INITIAL_ATTEMPTS) {
-                        playAlert()
+                        startDisconnectAlarm()
                         updateState(
                             currentState.copy(
                                 status = Status.DISCONNECTED,
@@ -663,7 +737,8 @@ class ListenService : Service() {
                                 disconnectReason = outcome.reason,
                                 pttTargetId = null,
                                 incomingSpeakers = emptyMap(),
-                                callState = CallState()
+                                callState = CallState(),
+                                isAlarmActive = alarmRunning.get()
                             )
                         )
                         return
@@ -672,9 +747,9 @@ class ListenService : Service() {
                     if (everConnected) {
                         val now = SystemClock.elapsedRealtime()
                         if (outageStartMs == 0L) outageStartMs = now
-                        if (!alertPlayedForOutage && (now - outageStartMs >= OUTAGE_ALERT_DELAY_MS || attempt >= 3)) {
-                            alertPlayedForOutage = true
-                            playAlert()
+                        // Trigger loud BEEP-BEEP-BEEP alarm promptly if audio stops for >3.5s or 2nd retry fails
+                        if (!alarmSilencedForOutage && (now - outageStartMs >= OUTAGE_ALARM_DELAY_MS || attempt >= 2)) {
+                            startDisconnectAlarm()
                         }
                     }
 
@@ -824,16 +899,23 @@ class ListenService : Service() {
             intercomTrack.play()
             activeBabyTrack = babyTrack
 
-            // 7. Start unified outbound writer + periodic PING thread
+            // 7. Start unified outbound writer + periodic PING + audio stall watchdog thread
+            lastAudioReceivedMs = SystemClock.elapsedRealtime()
             val outboundQueue = ArrayBlockingQueue<Protocol.Frame>(64)
             activeOutboundQueue = outboundQueue
             writerThread = Thread({
                 try {
                     while (sessionGen.get() == gen && !socket.isClosed && !Thread.currentThread().isInterrupted) {
-                        val outFrame = outboundQueue.poll(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                        val outFrame = outboundQueue.poll(WATCHDOG_POLL_MS, TimeUnit.MILLISECONDS)
                         if (outFrame != null) {
                             Protocol.writeFrame(output, outFrame.type, outFrame.payload)
                         } else {
+                            // Safety watchdog: if baby audio stops arriving for >7s, force reconnect + alarm!
+                            if (SystemClock.elapsedRealtime() - lastAudioReceivedMs > AUDIO_STALL_TIMEOUT_MS) {
+                                Log.w(TAG, "Audio stream stalled for >${AUDIO_STALL_TIMEOUT_MS}ms; forcing reconnect")
+                                try { socket.close() } catch (_: Exception) {}
+                                break
+                            }
                             Protocol.writeFrame(output, Protocol.FRAME_PING, Protocol.EMPTY_PAYLOAD)
                         }
                     }
@@ -847,6 +929,11 @@ class ListenService : Service() {
                 start()
             }
 
+            desiredCameraFacing = hello.cameraFacing
+            if (!hello.cameraAvailable) {
+                wantVideo.set(false)
+            }
+
             onConnected()
             updateState(
                 currentState.copy(
@@ -855,9 +942,23 @@ class ListenService : Service() {
                     childName = hello.childName,
                     reconnectAttempt = 0,
                     pinError = null,
-                    disconnectReason = null
+                    disconnectReason = null,
+                    isAlarmActive = false,
+                    cameraAvailable = hello.cameraAvailable,
+                    videoEnabled = wantVideo.get(),
+                    cameraFacing = desiredCameraFacing
                 )
             )
+
+            // Re-enable video automatically if we reconnected while watching
+            if (wantVideo.get() && hello.cameraAvailable) {
+                enqueueControlOutbound(
+                    Protocol.Frame(
+                        Protocol.FRAME_VIDEO_CONTROL,
+                        Protocol.encodeVideoControl(true, desiredCameraFacing)
+                    )
+                )
+            }
 
             // 8. Main frame receive & dual-track playback loop
             var babyDecodedBuffer = ShortArray(2048)
@@ -870,6 +971,7 @@ class ListenService : Service() {
 
                 when (frame.type) {
                     Protocol.FRAME_AUDIO -> {
+                        lastAudioReceivedMs = SystemClock.elapsedRealtime()
                         val len = frame.payload.size
                         if (len > 0) {
                             if (babyDecodedBuffer.size < len) {
@@ -888,6 +990,16 @@ class ListenService : Service() {
                                 }
                             }
                         }
+                    }
+
+                    Protocol.FRAME_VIDEO -> {
+                        if (wantVideo.get() && onVideoFrame != null) {
+                            handleIncomingVideoFrame(frame.payload)
+                        }
+                    }
+
+                    Protocol.FRAME_VIDEO_STATE -> {
+                        handleIncomingVideoState(frame.payload)
                     }
 
                     Protocol.FRAME_INTERCOM_AUDIO -> {
@@ -1020,7 +1132,7 @@ class ListenService : Service() {
                                 )
                             )
                         )
-                        playAlert()
+                        playIncomingCallChime()
                         postIncomingCallAlertNotification(sig.peerName)
                     } else if (call.status == CallStatus.OUTGOING_RINGING && call.peerId == sig.peerId) {
                         // Both tapped Call at the exact same moment -> connect immediately!
@@ -1115,11 +1227,177 @@ class ListenService : Service() {
             .build()
     }
 
+    // --- Remote Video Frame Decoding & State ---
+
+    private fun handleIncomingVideoFrame(payload: ByteArray) {
+        val cb = onVideoFrame ?: return
+        try {
+            val decoded = Protocol.decodeVideoFrame(payload) ?: return
+            val raw = BitmapFactory.decodeByteArray(decoded.jpegBytes, 0, decoded.jpegBytes.size)
+                ?: return
+            val finalBitmap = if (decoded.rotationDegrees != 0 || decoded.isFront) {
+                val matrix = Matrix()
+                if (decoded.rotationDegrees != 0) {
+                    matrix.postRotate(decoded.rotationDegrees.toFloat())
+                }
+                if (decoded.isFront) {
+                    matrix.postScale(-1f, 1f)
+                }
+                val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                if (rotated !== raw) {
+                    raw.recycle()
+                }
+                rotated
+            } else {
+                raw
+            }
+            mainHandler.post {
+                onVideoFrame?.invoke(finalBitmap) ?: finalBitmap.recycle()
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "Video frame decode skipped: ${e.message}")
+        }
+    }
+
+    private fun handleIncomingVideoState(payload: ByteArray) {
+        try {
+            val vs = Protocol.decodeVideoState(payload)
+            desiredCameraFacing = vs.facing
+            if (!vs.available) {
+                wantVideo.set(false)
+            }
+            updateState(
+                currentState.copy(
+                    cameraAvailable = vs.available,
+                    videoEnabled = wantVideo.get() && vs.available,
+                    cameraFacing = vs.facing
+                )
+            )
+            if (!vs.error.isNullOrBlank()) {
+                wantVideo.set(false)
+                updateState(currentState.copy(videoEnabled = false))
+                emitEventMessage(vs.error)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse video state", e)
+        }
+    }
+
+    // --- Loud Repeating Safety Disconnect Alarm ("BEEP-BEEP-BEEP") & Incoming Call Chime ---
+
+    private fun startDisconnectAlarm() {
+        if (alarmSilencedForOutage) return
+        if (!alarmRunning.compareAndSet(false, true)) return
+        updateState(currentState.copy(isAlarmActive = true))
+        alarmThread = Thread({
+            while (alarmRunning.get() && !Thread.currentThread().isInterrupted) {
+                playLoudTripleBeepOnce()
+                vibrateAlarmPattern()
+                try {
+                    Thread.sleep(ALARM_REPEAT_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }, "DisconnectAlarmThread").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopDisconnectAlarm() {
+        val wasRunning = alarmRunning.getAndSet(false)
+        alarmThread?.interrupt()
+        alarmThread = null
+        if (wasRunning) {
+            updateState(currentState.copy(isAlarmActive = false))
+        }
+    }
+
+    private fun playLoudTripleBeepOnce() {
+        var track: AudioTrack? = null
+        try {
+            val sampleRate = 24000
+            val beepMs = 190
+            val gapMs = 110
+            val totalMs = (beepMs * 3) + (gapMs * 2)
+            val totalSamples = sampleRate * totalMs / 1000
+            val pcm = ShortArray(totalSamples)
+
+            fun fillUrgentBeep(startMs: Int, durationMs: Int) {
+                val startSample = sampleRate * startMs / 1000
+                val count = sampleRate * durationMs / 1000
+                val fadeSamples = (sampleRate * 8 / 1000).coerceAtLeast(1)
+                for (i in 0 until count) {
+                    val idx = startSample + i
+                    if (idx >= pcm.size) break
+                    val env = when {
+                        i < fadeSamples -> i.toDouble() / fadeSamples
+                        i > count - fadeSamples -> (count - i).toDouble() / fadeSamples
+                        else -> 1.0
+                    }.coerceIn(0.0, 1.0)
+                    // Sharp, piercing dual-harmonic alarm tone (1046 Hz + 2093 Hz) so sleeping parents wake up
+                    val p1 = 2.0 * kotlin.math.PI * 1046.5 * i / sampleRate
+                    val p2 = 2.0 * kotlin.math.PI * 2093.0 * i / sampleRate
+                    val wave = (0.72 * kotlin.math.sin(p1)) + (0.28 * kotlin.math.sin(p2))
+                    val sample = (wave * 0.95 * env * Short.MAX_VALUE).toInt()
+                    pcm[idx] = sample.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+            }
+
+            fillUrgentBeep(0, beepMs)
+            fillUrgentBeep(beepMs + gapMs, beepMs)
+            fillUrgentBeep((beepMs + gapMs) * 2, beepMs)
+
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val format = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(pcm.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            Thread.sleep((totalMs + 80).toLong())
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to play loud disconnect alarm", e)
+        } finally {
+            try { track?.stop() } catch (_: Exception) {}
+            try { track?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun vibrateAlarmPattern() {
+        try {
+            val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (vibrator.hasVibrator()) {
+                val effect = VibrationEffect.createWaveform(longArrayOf(0, 200, 100, 200, 100, 260), -1)
+                vibrator.vibrate(effect)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     /**
-     * Plays a gentle built-in two-tone ascending fifth chime (C5 -> G5) synthesized in PCM.
-     * Avoids external third-party audio assets.
+     * Gentle two-tone chime (C5 -> G5) for incoming parent-to-parent calls.
      */
-    private fun playAlert() {
+    private fun playIncomingCallChime() {
         Thread({
             var track: AudioTrack? = null
             try {
@@ -1142,7 +1420,7 @@ class ListenService : Service() {
                             else -> 1.0
                         }.coerceIn(0.0, 1.0)
                         val phase = 2.0 * kotlin.math.PI * freqHz * i / sampleRate
-                        val sample = (kotlin.math.sin(phase) * 0.35 * env * Short.MAX_VALUE).toInt()
+                        val sample = (kotlin.math.sin(phase) * 0.40 * env * Short.MAX_VALUE).toInt()
                         pcm[idx] = sample.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                     }
                 }
@@ -1170,12 +1448,12 @@ class ListenService : Service() {
                 track.play()
                 Thread.sleep((tone1Ms + gapMs + tone2Ms + 60).toLong())
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to play alert chime", e)
+                Log.w(TAG, "Failed to play incoming call chime", e)
             } finally {
                 try { track?.stop() } catch (_: Exception) {}
                 try { track?.release() } catch (_: Exception) {}
             }
-        }, "AlertChimeThread").apply {
+        }, "IncomingCallChimeThread").apply {
             isDaemon = true
             start()
         }
@@ -1398,8 +1676,10 @@ class ListenService : Service() {
 
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val READ_TIMEOUT_MS = 10_000
-        private const val PING_INTERVAL_MS = 4_000L
+        private const val WATCHDOG_POLL_MS = 2_500L
+        private const val AUDIO_STALL_TIMEOUT_MS = 7_000L
         private const val MAX_INITIAL_ATTEMPTS = 3
-        private const val OUTAGE_ALERT_DELAY_MS = 12_000L
+        private const val OUTAGE_ALARM_DELAY_MS = 3_500L
+        private const val ALARM_REPEAT_INTERVAL_MS = 7_000L
     }
 }

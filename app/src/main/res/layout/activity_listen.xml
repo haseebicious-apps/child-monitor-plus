@@ -52,12 +52,43 @@
             android:textStyle="bold" />
     </LinearLayout>
 
+    <!-- Loud Disconnect Safety Alarm Banner -->
+    <LinearLayout
+        android:id="@+id/alarmBannerCard"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_card"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="12dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/disconnectAlarmTitle"
+            android:textColor="@color/status_error"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/silenceAlarmButton"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/silenceAlarm"
+            android:textColor="@color/status_error"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <!-- Incoming Walkie-Talkie Speaker Banner -->
     <LinearLayout
         android:id="@+id/incomingSpeakerBanner"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="10dp"
         android:background="@drawable/bg_banner_other"
         android:orientation="vertical"
         android:padding="12dp"
@@ -77,7 +108,7 @@
         android:id="@+id/callBannerCard"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="10dp"
         android:background="@drawable/bg_banner_other"
         android:orientation="vertical"
         android:padding="14dp"
@@ -139,7 +170,7 @@
         android:id="@+id/otherListenersCard"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="10dp"
         android:background="@drawable/bg_card"
         android:orientation="vertical"
         android:padding="12dp"
@@ -172,7 +203,7 @@
         android:id="@+id/onlyYouText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:text="@string/onlyYouListening"
         android:textColor="@color/text_secondary"
         android:textSize="13sp"
@@ -182,18 +213,86 @@
         android:id="@+id/disconnectReasonText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:textColor="@color/status_error"
         android:textSize="13sp"
         android:visibility="gone" />
 
-    <!-- Audio Waveform -->
+    <!-- Remote Camera Controls Row -->
+    <LinearLayout
+        android:id="@+id/cameraControlsRow"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/cameraToggleButton"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:text="@string/cameraOn"
+            android:textSize="13sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/cameraFlipButton"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:text="@string/flipCamera"
+            android:textSize="13sp"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Remote Camera Preview Container -->
+    <FrameLayout
+        android:id="@+id/remoteVideoContainer"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="10dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_card"
+        android:padding="4dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/remoteVideoView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:contentDescription="@string/remoteCameraTitle"
+            android:scaleType="fitCenter" />
+
+        <TextView
+            android:id="@+id/waitingForVideoText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:text="@string/waitingForVideo"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+    </FrameLayout>
+
+    <!-- Audio Waveform (full height when camera off, compact bar when camera on) -->
     <de.rochefort.childmonitor.VolumeView
         android:id="@+id/volume"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="14dp"
-        android:layout_marginBottom="14dp"
+        android:layout_marginTop="10dp"
+        android:layout_marginBottom="12dp"
         android:layout_weight="1" />
 
     <!-- Bottom Controls -->
