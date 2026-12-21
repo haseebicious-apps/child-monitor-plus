@@ -1,0 +1,3 @@
+- Added store screenshots and 1024x500 feature graphic for F-Droid, Play Store, and GitHub README
+- Upgraded to Android 15 targetSdk 35 with edge-to-edge inset safety
+- Cleaned up Network Address list on the Child screen by hiding cellular carrier interfaces when Wi-Fi/VPN is active

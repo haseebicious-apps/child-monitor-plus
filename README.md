@@ -1,8 +1,19 @@
 # Child Monitor Plus
 
+![Child Monitor Plus](fastlane/metadata/android/en-US/images/featureGraphic.png)
+
 An open-source local Wi-Fi baby monitor for Android. Place one phone in your child's room and listen from one or more parent phones on your home network, with no cloud servers or accounts.
 
 This project is a modified fork of [Child Monitor](https://github.com/rochefort/child-monitor) by Enguerrand de Rochefort, which was forked from [Protect Baby Monitor](https://github.com/brarcher/protect-baby-monitor) by Branden Archer. Modified in 2026 under the GNU General Public License v3 (GPLv3).
+
+## Screenshots
+
+<p align="center">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/1.jpg" width="22%" alt="Home Screen" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/2.jpg" width="22%" alt="Child Device Mode" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/3.jpg" width="22%" alt="Parent Discovery" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/4.jpg" width="22%" alt="Parent Listening" />
+</p>
 
 ## Features
 

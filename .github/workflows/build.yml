@@ -52,7 +52,7 @@ jobs:
             echo "No SIGNING_KEY_BASE64 secret available; skipping signed release build."
           fi
 
-      - name: Build Signed GitHub Release APK
+      - name: Build Signed GitHub Release APK & Play Store AAB
         if: steps.keystore.outputs.path != ''
         env:
           KEYSTORE_FILE: ${{ steps.keystore.outputs.path }}
@@ -60,9 +60,10 @@ jobs:
           KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          ./gradlew assembleGithubRelease
+          ./gradlew assembleGithubRelease bundleFdroidRelease
           VERSION=$(grep -oE 'versionName\s+"[^"]+"' app/build.gradle | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
           cp app/build/outputs/apk/github/release/app-github-release.apk "app/build/outputs/apk/github/release/child-monitor-plus-v${VERSION}.apk"
+          cp app/build/outputs/bundle/fdroidRelease/app-fdroid-release.aab "app/build/outputs/bundle/fdroidRelease/child-monitor-plus-play-v${VERSION}.aab"
 
       - name: Upload Signed Release APK
         if: steps.keystore.outputs.path != ''
@@ -70,6 +71,13 @@ jobs:
         with:
           name: child-monitor-plus-release-apk
           path: app/build/outputs/apk/github/release/child-monitor-plus-*.apk
+
+      - name: Upload Play Store AAB Artifact (not attached to GitHub Releases)
+        if: steps.keystore.outputs.path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: child-monitor-plus-play-store-aab
+          path: app/build/outputs/bundle/fdroidRelease/child-monitor-plus-play-*.aab
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v') && steps.keystore.outputs.path != ''

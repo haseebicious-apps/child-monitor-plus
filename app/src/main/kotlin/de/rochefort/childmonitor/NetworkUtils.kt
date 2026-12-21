@@ -48,11 +48,16 @@ object NetworkUtils {
         } catch (e: Exception) {
             Log.w(TAG, "Failed to enumerate network interfaces", e)
         }
-        return result.sortedWith(
+        val sorted = result.sortedWith(
             compareByDescending<LocalAddress> { it.isIpv4 }
                 .thenByDescending { it.interfaceName.startsWith("wlan") }
                 .thenBy { it.interfaceName }
         )
+        // Hide cellular carrier interfaces (rmnet*/ccmni*) when Wi-Fi, Ethernet, or VPN is available
+        val nonCellular = sorted.filterNot {
+            it.interfaceName.startsWith("rmnet") || it.interfaceName.startsWith("ccmni")
+        }
+        return if (nonCellular.isNotEmpty()) nonCellular else sorted
     }
 
     fun getBroadcastAddresses(): List<InetAddress> {
