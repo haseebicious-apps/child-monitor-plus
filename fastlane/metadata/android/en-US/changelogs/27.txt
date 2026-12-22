@@ -1,0 +1,6 @@
+- Full native-aspect HD remote camera streaming (fixes squarish cropping on wide tablet and phone cameras) with pinch-to-zoom, drag-to-pan, and double-tap reset
+- Selectable and Auto-Adaptive video quality tiers (remembers your preferred quality and adapts to Wi-Fi reliability)
+- Dark-room remote camera exposure control slider
+- Remote child screen night-light slider (auto-off after 30s or Keep On)
+- Two-step Talk-to-Baby-Room (Tap to Arm -> Hold to Speak, auto-locks for safety, and notifies/relays audio to other listening parents)
+- Requests microphone, camera, and notification permissions upfront on first launch

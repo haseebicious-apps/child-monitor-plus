@@ -35,6 +35,7 @@ import android.text.InputType
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -73,6 +74,8 @@ class MonitorActivity : AppCompatActivity() {
     private lateinit var batteryHintContainer: View
     private lateinit var remoteCameraSwitch: MaterialSwitch
     private lateinit var cameraStatusText: TextView
+    private lateinit var childLightOverlay: View
+    private lateinit var childLightOverlayText: TextView
     private var updatingCameraSwitch = false
 
     private val connection = object : ServiceConnection {
@@ -93,6 +96,16 @@ class MonitorActivity : AppCompatActivity() {
             delegate.localNightMode = AppCompatDelegate.MODE_NIGHT_YES
         }
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
         setContentView(R.layout.activity_monitor)
 
         textService = findViewById(R.id.textService)
@@ -111,6 +124,12 @@ class MonitorActivity : AppCompatActivity() {
         batteryHintContainer = findViewById(R.id.batteryHintContainer)
         remoteCameraSwitch = findViewById(R.id.remoteCameraSwitch)
         cameraStatusText = findViewById(R.id.cameraStatusText)
+        childLightOverlay = findViewById(R.id.childLightOverlay)
+        childLightOverlayText = findViewById(R.id.childLightOverlayText)
+
+        childLightOverlay.setOnClickListener {
+            monitorService?.turnOffChildLight()
+        }
 
         remoteCameraSwitch.setOnCheckedChangeListener { _, isChecked ->
             if (updatingCameraSwitch) return@setOnCheckedChangeListener
@@ -268,6 +287,7 @@ class MonitorActivity : AppCompatActivity() {
 
         updatePinUi()
         updateCameraUi(state)
+        applyNightLightUi(state.lightBrightness)
         renderTrustedParents(state.trustedParents)
 
         if (state.addresses.isEmpty()) {
@@ -276,6 +296,24 @@ class MonitorActivity : AppCompatActivity() {
             addressText.text = state.addresses.joinToString("\n") { "${it.hostAddress} (${it.interfaceName})" }
         }
         portText.text = "${getString(R.string.portTitle)}: ${state.port}"
+    }
+
+    private fun applyNightLightUi(brightnessPercent: Int) {
+        val lp = window.attributes
+        if (brightnessPercent > 0) {
+            childLightOverlay.visibility = View.VISIBLE
+            childLightOverlayText.text = getString(R.string.childLightActiveBanner, brightnessPercent)
+            lp.screenBrightness = (brightnessPercent / 100f).coerceIn(0.05f, 1.0f)
+            window.attributes = lp
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            childLightOverlay.visibility = View.GONE
+            if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+            }
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     private fun updateCameraUi(state: MonitorService.MonitorState?) {

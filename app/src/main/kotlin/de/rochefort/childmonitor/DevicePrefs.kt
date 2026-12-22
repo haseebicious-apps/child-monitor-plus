@@ -221,8 +221,16 @@ class DevicePrefs(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_CHILD_ALWAYS_DARK, value).apply()
 
     var remoteCameraEnabled: Boolean
-        get() = prefs.getBoolean(KEY_REMOTE_CAMERA_ENABLED, false)
+        get() = prefs.getBoolean(KEY_REMOTE_CAMERA_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_REMOTE_CAMERA_ENABLED, value).apply()
+
+    var hasPromptedStartupPermissions: Boolean
+        get() = prefs.getBoolean(KEY_PROMPTED_PERMISSIONS, false)
+        set(value) = prefs.edit().putBoolean(KEY_PROMPTED_PERMISSIONS, value).apply()
+
+    var preferredVideoQuality: String
+        get() = prefs.getString(KEY_PREFERRED_VIDEO_QUALITY, Protocol.QUALITY_AUTO) ?: Protocol.QUALITY_AUTO
+        set(value) = prefs.edit().putString(KEY_PREFERRED_VIDEO_QUALITY, value).apply()
 
     fun themeModeToNightMode(): Int {
         return when (themeMode) {
@@ -245,6 +253,8 @@ class DevicePrefs(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_CHILD_ALWAYS_DARK = "child_always_dark"
         private const val KEY_REMOTE_CAMERA_ENABLED = "remote_camera_enabled"
+        private const val KEY_PROMPTED_PERMISSIONS = "prompted_startup_permissions"
+        private const val KEY_PREFERRED_VIDEO_QUALITY = "preferred_video_quality"
 
         const val THEME_SYSTEM = "system"
         const val THEME_LIGHT = "light"

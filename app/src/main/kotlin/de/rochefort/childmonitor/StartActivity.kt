@@ -84,6 +84,32 @@ class StartActivity : AppCompatActivity() {
         }
 
         setupThemeControls()
+        requestStartupPermissionsIfNeeded()
+    }
+
+    private fun requestStartupPermissionsIfNeeded() {
+        if (prefs.hasPromptedStartupPermissions) return
+        prefs.hasPromptedStartupPermissions = true
+        val needed = ArrayList<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_STARTUP_PERMISSIONS)
+        }
     }
 
     private fun setupThemeControls() {
@@ -214,6 +240,7 @@ class StartActivity : AppCompatActivity() {
 
     companion object {
         const val TAG = "ChildMonitor"
+        private const val REQ_STARTUP_PERMISSIONS = 1000
         private const val REQ_CHILD_PERMISSIONS = 1001
         private const val REQ_PARENT_PERMISSIONS = 1002
     }

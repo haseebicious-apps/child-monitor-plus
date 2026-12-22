@@ -30,7 +30,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.Network
@@ -45,6 +48,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -78,6 +82,8 @@ class MonitorService : Service() {
         val cameraAllowed: Boolean = false,
         val cameraActive: Boolean = false,
         val cameraFacing: String = Protocol.CAMERA_BACK,
+        val lightBrightness: Int = 0,
+        val lightTemporary: Boolean = true,
         val errorMessage: String? = null
     )
 
@@ -90,9 +96,30 @@ class MonitorService : Service() {
     private lateinit var connectivityManager: ConnectivityManager
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    // Remote child screen night-light state
+    @Volatile
+    private var childLightBrightness: Int = 0
+    @Volatile
+    private var childLightTemporary: Boolean = true
+    private val lightAutoOffRunnable = Runnable {
+        applyChildLight(brightness = 0, temporary = true, durationSec = 30)
+    }
+
+    // Talk-to-Baby speaker state (plays parent's voice on child speaker & suppresses mic echo)
+    private val speakerLock = Any()
+    @Volatile
+    private var activeChildSpeakerId: String? = null
+    @Volatile
+    private var activeChildSpeakerName: String = ""
+    @Volatile
+    private var childSpeakMuteUntilMs: Long = 0L
+    private var childSpeakerTrack: AudioTrack? = null
+    private var childSpeakDecodeBuf = ShortArray(2048)
 
     private val serviceRunning = AtomicBoolean(false)
     @Volatile
@@ -143,11 +170,11 @@ class MonitorService : Service() {
                     activeClients[watcherId]?.offerLatestVideo(frame)
                 }
             },
-            onStateChanged = { active, facing, error ->
-                if (!active) {
+            onStateChanged = { camStatus ->
+                if (!camStatus.active) {
                     videoWatchers.clear()
                 }
-                broadcastVideoState(error)
+                broadcastVideoState(camStatus)
                 updateNotification()
                 emitState()
             }
@@ -225,6 +252,8 @@ class MonitorService : Service() {
         activeClients.clear()
         videoWatchers.clear()
         cameraStreamer.stop()
+        stopChildSpeaker(broadcastStop = false)
+        releaseScreenWakeLock()
         stopAudioCapture()
         releaseLocks()
 
@@ -245,8 +274,14 @@ class MonitorService : Service() {
             cameraAllowed = isCameraAllowed(),
             cameraActive = cameraStreamer.isActive(),
             cameraFacing = cameraStreamer.currentFacing,
+            lightBrightness = childLightBrightness,
+            lightTemporary = childLightTemporary,
             errorMessage = lastError
         )
+    }
+
+    fun turnOffChildLight() {
+        applyChildLight(brightness = 0, temporary = true, durationSec = 30)
     }
 
     /**
@@ -266,7 +301,7 @@ class MonitorService : Service() {
         }
         if (serviceRunning.get()) {
             startOrUpdateForeground()
-            broadcastVideoState(null)
+            broadcastVideoState(cameraStreamer.getCurrentStatus())
             udpResponder?.broadcastNow()
             reregisterMdnsService()
         }
@@ -577,7 +612,9 @@ class MonitorService : Service() {
                 sampleRate = AudioCodecDefines.FREQUENCY,
                 cameraAvailable = isCameraAllowed(),
                 cameraActive = cameraStreamer.isActive(),
-                cameraFacing = cameraStreamer.currentFacing
+                cameraFacing = cameraStreamer.currentFacing,
+                lightBrightness = childLightBrightness,
+                lightTemporary = childLightTemporary
             )
             Protocol.writeFrame(output, Protocol.FRAME_SERVER_HELLO, hello.toJsonBytes())
 
@@ -770,6 +807,12 @@ class MonitorService : Service() {
             while (audioRunning.get() && serviceRunning.get() && activeClients.isNotEmpty()) {
                 val read = audioRecord.read(pcmBuffer, 0, chunkSamples)
                 if (read > 0) {
+                    // Suppress child mic echo while a parent is speaking out of the child device's speaker
+                    val isTalkbackMuted = activeChildSpeakerId != null ||
+                        SystemClock.elapsedRealtime() < childSpeakMuteUntilMs
+                    if (isTalkbackMuted) {
+                        pcmBuffer.fill(0, 0, read)
+                    }
                     val encoded = AudioCodecDefines.CODEC.encode(pcmBuffer, read, ulawBuffer, 0)
                     if (encoded > 0) {
                         val payload = ulawBuffer.copyOf(encoded)
@@ -825,10 +868,20 @@ class MonitorService : Service() {
 
         fun offerLatestVideo(frame: Protocol.Frame) {
             if (closed.get()) return
-            latestVideoFrame.set(frame)
+            val overwritten = latestVideoFrame.getAndSet(frame) != null
+            if (overwritten) {
+                cameraStreamer.reportNetworkHealth(sendDurationMs = 500L, droppedFrame = true)
+            }
             if (queue.isEmpty()) {
                 queue.offer(VIDEO_WAKE_SENTINEL)
             }
+        }
+
+        private fun writeVideoFrameTimed(vFrame: Protocol.Frame) {
+            val t0 = SystemClock.elapsedRealtime()
+            Protocol.writeFrame(output, vFrame.type, vFrame.payload)
+            val elapsed = SystemClock.elapsedRealtime() - t0
+            cameraStreamer.reportNetworkHealth(sendDurationMs = elapsed, droppedFrame = false)
         }
 
         fun startAndRun() {
@@ -844,13 +897,13 @@ class MonitorService : Service() {
                             if (queue.isEmpty()) {
                                 val vFrame = latestVideoFrame.getAndSet(null)
                                 if (vFrame != null) {
-                                    Protocol.writeFrame(output, vFrame.type, vFrame.payload)
+                                    writeVideoFrameTimed(vFrame)
                                 }
                             }
                         } else {
                             val vFrame = latestVideoFrame.getAndSet(null)
                             if (vFrame != null) {
-                                Protocol.writeFrame(output, vFrame.type, vFrame.payload)
+                                writeVideoFrameTimed(vFrame)
                             } else {
                                 Protocol.writeFrame(output, Protocol.FRAME_PING, Protocol.EMPTY_PAYLOAD)
                             }
@@ -867,7 +920,7 @@ class MonitorService : Service() {
             writerThread = wt
             wt.start()
 
-            // Current thread becomes reader thread to process PING/PONG, intercom relay, video control, and disconnects
+            // Current thread becomes reader thread to process PING/PONG, intercom relay, video/light/speak control
             try {
                 while (!closed.get() && serviceRunning.get()) {
                     val incoming = Protocol.readFrame(input) ?: break
@@ -891,6 +944,18 @@ class MonitorService : Service() {
                         Protocol.FRAME_VIDEO_CONTROL -> {
                             handleVideoControl(clientId, incoming.payload)
                         }
+
+                        Protocol.FRAME_CHILD_LIGHT_CONTROL -> {
+                            handleChildLightControl(incoming.payload)
+                        }
+
+                        Protocol.FRAME_CHILD_SPEAK_STATE -> {
+                            handleChildSpeakState(clientId, deviceName, incoming.payload)
+                        }
+
+                        Protocol.FRAME_CHILD_SPEAK_AUDIO -> {
+                            handleChildSpeakAudio(clientId, incoming.payload)
+                        }
                     }
                 }
             } catch (_: SocketTimeoutException) {
@@ -908,6 +973,9 @@ class MonitorService : Service() {
             if (!closed.compareAndSet(false, true)) return
             writerThread?.interrupt()
             try { socket.close() } catch (_: Exception) {}
+            if (activeChildSpeakerId == clientId) {
+                stopChildSpeaker(broadcastStop = true)
+            }
             videoWatchers.remove(clientId)
             if (videoWatchers.isEmpty()) {
                 cameraStreamer.stop()
@@ -927,27 +995,23 @@ class MonitorService : Service() {
             val ctrl = Protocol.decodeVideoControl(payload)
             if (ctrl.enabled) {
                 if (!isCameraAllowed()) {
-                    val errState = Protocol.VideoStateMsg(
-                        available = false,
-                        active = false,
-                        facing = cameraStreamer.currentFacing,
-                        error = getString(R.string.cameraNotEnabledOnChild)
-                    )
+                    val status = cameraStreamer.getCurrentStatus(getString(R.string.cameraNotEnabledOnChild))
+                    val errState = toVideoStateMsg(status, available = false)
                     activeClients[clientId]?.enqueueControl(
                         Protocol.Frame(Protocol.FRAME_VIDEO_STATE, Protocol.encodeVideoState(errState))
                     )
                     return
                 }
                 videoWatchers[clientId] = true
-                cameraStreamer.start(ctrl.facing)
-                broadcastVideoState(null)
+                cameraStreamer.startOrUpdate(ctrl.facing, ctrl.quality, ctrl.exposure)
+                broadcastVideoState(cameraStreamer.getCurrentStatus())
                 emitState()
             } else {
                 videoWatchers.remove(clientId)
                 if (videoWatchers.isEmpty()) {
                     cameraStreamer.stop()
                 }
-                broadcastVideoState(null)
+                broadcastVideoState(cameraStreamer.getCurrentStatus())
                 emitState()
             }
         } catch (e: Exception) {
@@ -955,16 +1019,221 @@ class MonitorService : Service() {
         }
     }
 
-    private fun broadcastVideoState(error: String?) {
-        val stateMsg = Protocol.VideoStateMsg(
-            available = isCameraAllowed(),
-            active = cameraStreamer.isActive(),
-            facing = cameraStreamer.currentFacing,
-            error = error
+    private fun toVideoStateMsg(
+        cam: ChildCameraStreamer.CameraStatus,
+        available: Boolean = isCameraAllowed()
+    ): Protocol.VideoStateMsg {
+        return Protocol.VideoStateMsg(
+            available = available,
+            active = cam.active && available,
+            facing = cam.facing,
+            quality = cam.requestedQuality,
+            activeResolution = cam.activeResolution,
+            availableQualities = cam.availableQualities,
+            exposureMin = cam.exposureMin,
+            exposureMax = cam.exposureMax,
+            exposureCurrent = cam.exposureCurrent,
+            error = cam.error
         )
+    }
+
+    private fun broadcastVideoState(cam: ChildCameraStreamer.CameraStatus) {
+        val stateMsg = toVideoStateMsg(cam)
         val frame = Protocol.Frame(Protocol.FRAME_VIDEO_STATE, Protocol.encodeVideoState(stateMsg))
         for (client in activeClients.values) {
             client.enqueueControl(frame)
+        }
+    }
+
+    // --- Remote Child Screen Brightness / Night-Light ---
+
+    private fun handleChildLightControl(payload: ByteArray) {
+        try {
+            val msg = Protocol.decodeChildLightControl(payload)
+            applyChildLight(msg.brightness, msg.temporary, msg.durationSec)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to handle child light control", e)
+        }
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun applyChildLight(brightness: Int, temporary: Boolean, durationSec: Int) {
+        mainHandler.removeCallbacks(lightAutoOffRunnable)
+        val clamped = brightness.coerceIn(0, 100)
+        childLightBrightness = clamped
+        childLightTemporary = temporary
+
+        if (clamped > 0) {
+            acquireScreenWakeLock(if (temporary) (durationSec * 1000L + 2000L) else 0L)
+            if (temporary) {
+                mainHandler.postDelayed(lightAutoOffRunnable, durationSec * 1000L)
+            }
+            // Bring MonitorActivity to the foreground if screen was off so the soft night-light illuminates the room
+            try {
+                val wakeIntent = Intent(this, MonitorActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
+                }
+                startActivity(wakeIntent)
+            } catch (e: Exception) {
+                Log.d(TAG, "MonitorActivity wakeup skipped: ${e.message}")
+            }
+        } else {
+            releaseScreenWakeLock()
+        }
+
+        val stateFrame = Protocol.Frame(
+            Protocol.FRAME_CHILD_LIGHT_STATE,
+            Protocol.encodeChildLightState(childLightBrightness, childLightTemporary)
+        )
+        for (client in activeClients.values) {
+            client.enqueueControl(stateFrame)
+        }
+        emitState()
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireScreenWakeLock(timeoutMs: Long) {
+        releaseScreenWakeLock()
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val lock = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "ChildMonitor:NightLightWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                if (timeoutMs > 0L) acquire(timeoutMs) else acquire()
+            }
+            screenWakeLock = lock
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not acquire night-light screen WakeLock: ${e.message}")
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        try {
+            screenWakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+        screenWakeLock = null
+    }
+
+    // --- Talk-to-Baby Speaker Playback (with anti-feedback mute + relay to other listening parents) ---
+
+    private fun handleChildSpeakState(senderId: String, senderName: String, payload: ByteArray) {
+        try {
+            val active = Protocol.decodeChildSpeakState(payload)
+            if (active) {
+                startChildSpeaker(senderId, senderName)
+            } else if (activeChildSpeakerId == senderId) {
+                stopChildSpeaker(broadcastStop = true)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse child speak state", e)
+        }
+    }
+
+    private fun startChildSpeaker(senderId: String, senderName: String) {
+        synchronized(speakerLock) {
+            if (activeChildSpeakerId != null && activeChildSpeakerId != senderId) {
+                return // Another parent is already speaking to the baby room
+            }
+            activeChildSpeakerId = senderId
+            activeChildSpeakerName = senderName
+            if (childSpeakerTrack == null) {
+                val sampleRate = AudioCodecDefines.FREQUENCY
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioCodecDefines.CHANNEL_CONFIGURATION_OUT,
+                    AudioCodecDefines.ENCODING
+                ).coerceAtLeast(1024)
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioCodecDefines.CHANNEL_CONFIGURATION_OUT)
+                    .setEncoding(AudioCodecDefines.ENCODING)
+                    .build()
+                childSpeakerTrack = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes((minBuf * 2).coerceAtLeast(2048))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build().apply {
+                        play()
+                    }
+            }
+        }
+        // Notify other listening parents so they hear & see who is soothing the baby
+        val stateFrame = Protocol.Frame(
+            Protocol.FRAME_INTERCOM_STATE,
+            Protocol.encodeRelayedIntercomState(
+                senderId,
+                senderName,
+                active = true,
+                mode = Protocol.INTERCOM_MODE_CHILD_SPEAK
+            )
+        )
+        for ((id, client) in activeClients) {
+            if (id != senderId) client.enqueueControl(stateFrame)
+        }
+    }
+
+    private fun handleChildSpeakAudio(senderId: String, ulawBytes: ByteArray) {
+        if (ulawBytes.isEmpty()) return
+        synchronized(speakerLock) {
+            if (activeChildSpeakerId != senderId) return
+            val track = childSpeakerTrack ?: return
+            if (childSpeakDecodeBuf.size < ulawBytes.size) {
+                childSpeakDecodeBuf = ShortArray(ulawBytes.size)
+            }
+            val decoded = AudioCodecDefines.CODEC.decode(childSpeakDecodeBuf, ulawBytes, ulawBytes.size, 0)
+            if (decoded > 0) {
+                track.write(childSpeakDecodeBuf, 0, decoded)
+            }
+        }
+        // Route the soothing voice to other listening parents too so they hear it cleanly instead of muted silence
+        val relayed = Protocol.Frame(
+            Protocol.FRAME_INTERCOM_AUDIO,
+            Protocol.encodeIntercomAudio(senderId, ulawBytes)
+        )
+        for ((id, client) in activeClients) {
+            if (id != senderId) client.enqueueAudio(relayed)
+        }
+    }
+
+    private fun stopChildSpeaker(broadcastStop: Boolean) {
+        val prevId: String?
+        val prevName: String
+        synchronized(speakerLock) {
+            prevId = activeChildSpeakerId
+            prevName = activeChildSpeakerName
+            activeChildSpeakerId = null
+            activeChildSpeakerName = ""
+            childSpeakMuteUntilMs = SystemClock.elapsedRealtime() + 240L
+            try { childSpeakerTrack?.stop() } catch (_: Exception) {}
+            try { childSpeakerTrack?.release() } catch (_: Exception) {}
+            childSpeakerTrack = null
+        }
+        if (broadcastStop && prevId != null) {
+            val stateFrame = Protocol.Frame(
+                Protocol.FRAME_INTERCOM_STATE,
+                Protocol.encodeRelayedIntercomState(
+                    prevId,
+                    prevName,
+                    active = false,
+                    mode = Protocol.INTERCOM_MODE_CHILD_SPEAK
+                )
+            )
+            for ((id, client) in activeClients) {
+                if (id != prevId) client.enqueueControl(stateFrame)
+            }
         }
     }
 

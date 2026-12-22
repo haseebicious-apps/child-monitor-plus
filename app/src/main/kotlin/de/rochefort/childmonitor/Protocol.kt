@@ -1,20 +1,21 @@
 /*
- * This file is part of Child Monitor (v2.0 fork).
- * Modified 2026: Added framed binary protocol, HMAC-SHA256 PIN challenge-response,
- * trusted-device tokens, heartbeats, and multi-listener presence updates.
+ * This file is part of Child Monitor Plus (v2.4).
+ * Modified 2026: Framed binary protocol with 4-byte frame length (supports full HD
+ * native-aspect JPEG frames), HMAC-SHA256 PIN auth, multi-parent intercom/call,
+ * remote camera quality & exposure control, remote child screen light, and Talk-to-Baby.
  *
- * Child Monitor is free software: you can redistribute it and/or modify
+ * Child Monitor Plus is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * Child Monitor is distributed in the hope that it will be useful,
+ * Child Monitor Plus is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with Child Monitor. If not, see <http://www.gnu.org/licenses/>.
+ * along with Child Monitor Plus. If not, see <http://www.gnu.org/licenses/>.
  */
 package de.rochefort.childmonitor
 
@@ -35,12 +36,14 @@ object Protocol {
     const val MDNS_SERVICE_TYPE = "_childmonitor._tcp."
     const val DISCOVERY_MAGIC = "CM_DISC_V2"
 
+    const val MAX_FRAME_BYTES = 2_000_000
+
     val MAGIC_HEADER: ByteArray = byteArrayOf(
         'C'.code.toByte(),
         'M'.code.toByte(),
         '0'.code.toByte(),
         '2'.code.toByte(),
-        1
+        2
     )
 
     // Child -> Parent frame types
@@ -56,15 +59,29 @@ object Protocol {
     // Parent -> Child frame types
     const val FRAME_CLIENT_AUTH: Byte = 0x11
 
-    // Parent <-> Parent intercom & call frames (relayed by Child, NEVER played in baby's room)
+    // Parent <-> Parent intercom & call frames (relayed by Child, NEVER played on child speaker)
     const val FRAME_INTERCOM_AUDIO: Byte = 0x20
     const val FRAME_INTERCOM_STATE: Byte = 0x21
     const val FRAME_CALL_SIGNAL: Byte = 0x22
+
+    // Remote camera video & exposure/quality control
+    const val FRAME_VIDEO: Byte = 0x30
+    const val FRAME_VIDEO_CONTROL: Byte = 0x31
+    const val FRAME_VIDEO_STATE: Byte = 0x32
+
+    // Remote child screen night-light / brightness control
+    const val FRAME_CHILD_LIGHT_CONTROL: Byte = 0x33
+    const val FRAME_CHILD_LIGHT_STATE: Byte = 0x34
+
+    // Speak-to-child-room talkback (plays on child speaker + notifies/routes to other parents)
+    const val FRAME_CHILD_SPEAK_AUDIO: Byte = 0x40
+    const val FRAME_CHILD_SPEAK_STATE: Byte = 0x41
 
     const val TARGET_ALL_PARENTS = "*"
 
     const val INTERCOM_MODE_PTT = "ptt"
     const val INTERCOM_MODE_CALL = "call"
+    const val INTERCOM_MODE_CHILD_SPEAK = "child_speak"
 
     const val CALL_INVITE = "INVITE"
     const val CALL_ACCEPT = "ACCEPT"
@@ -72,13 +89,14 @@ object Protocol {
     const val CALL_CANCEL = "CANCEL"
     const val CALL_END = "END"
 
-    // Remote camera video frames (Child <-> Parent)
-    const val FRAME_VIDEO: Byte = 0x30
-    const val FRAME_VIDEO_CONTROL: Byte = 0x31
-    const val FRAME_VIDEO_STATE: Byte = 0x32
-
     const val CAMERA_BACK = "back"
     const val CAMERA_FRONT = "front"
+
+    const val QUALITY_AUTO = "auto"
+    const val QUALITY_LOW = "low"
+    const val QUALITY_MEDIUM = "medium"
+    const val QUALITY_HIGH = "high"
+    const val QUALITY_MAX = "max"
 
     // Auth result statuses
     const val STATUS_OK = "OK"
@@ -102,7 +120,9 @@ object Protocol {
         val sampleRate: Int,
         val cameraAvailable: Boolean = false,
         val cameraActive: Boolean = false,
-        val cameraFacing: String = CAMERA_BACK
+        val cameraFacing: String = CAMERA_BACK,
+        val lightBrightness: Int = 0,
+        val lightTemporary: Boolean = true
     ) {
         fun toJsonBytes(): ByteArray {
             val obj = JSONObject()
@@ -114,6 +134,8 @@ object Protocol {
                 .put("cameraAvailable", cameraAvailable)
                 .put("cameraActive", cameraActive)
                 .put("cameraFacing", cameraFacing)
+                .put("lightBrightness", lightBrightness)
+                .put("lightTemporary", lightTemporary)
             return obj.toString().toByteArray(Charsets.UTF_8)
         }
 
@@ -128,7 +150,9 @@ object Protocol {
                     sampleRate = obj.optInt("sampleRate", AudioCodecDefines.FREQUENCY),
                     cameraAvailable = obj.optBoolean("cameraAvailable", false),
                     cameraActive = obj.optBoolean("cameraActive", false),
-                    cameraFacing = obj.optString("cameraFacing", CAMERA_BACK)
+                    cameraFacing = obj.optString("cameraFacing", CAMERA_BACK),
+                    lightBrightness = obj.optInt("lightBrightness", 0),
+                    lightTemporary = obj.optBoolean("lightTemporary", true)
                 )
             }
         }
@@ -339,17 +363,30 @@ object Protocol {
         )
     }
 
-    // --- Remote Camera Video Helpers ---
+    // --- Remote Camera Video, Quality & Exposure Helpers ---
+
+    data class QualityOption(
+        val id: String,
+        val label: String
+    )
 
     data class VideoControlMsg(
         val enabled: Boolean,
-        val facing: String = CAMERA_BACK
+        val facing: String = CAMERA_BACK,
+        val quality: String = QUALITY_AUTO,
+        val exposure: Int? = null
     )
 
     data class VideoStateMsg(
         val available: Boolean,
         val active: Boolean,
         val facing: String = CAMERA_BACK,
+        val quality: String = QUALITY_AUTO,
+        val activeResolution: String = "",
+        val availableQualities: List<QualityOption> = emptyList(),
+        val exposureMin: Int = 0,
+        val exposureMax: Int = 0,
+        val exposureCurrent: Int = 0,
         val error: String? = null
     )
 
@@ -376,28 +413,50 @@ object Protocol {
         return DecodedVideoFrame(rotationDegrees, isFront, jpeg)
     }
 
-    fun encodeVideoControl(enabled: Boolean, facing: String): ByteArray {
-        return JSONObject()
+    fun encodeVideoControl(
+        enabled: Boolean,
+        facing: String,
+        quality: String = QUALITY_AUTO,
+        exposure: Int? = null
+    ): ByteArray {
+        val obj = JSONObject()
             .put("enabled", enabled)
             .put("facing", facing)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
+            .put("quality", quality)
+        if (exposure != null) {
+            obj.put("exposure", exposure)
+        }
+        return obj.toString().toByteArray(Charsets.UTF_8)
     }
 
     fun decodeVideoControl(bytes: ByteArray): VideoControlMsg {
         val obj = JSONObject(String(bytes, Charsets.UTF_8))
         val facing = obj.optString("facing", CAMERA_BACK)
+        val quality = obj.optString("quality", QUALITY_AUTO)
+        val exposure = if (obj.has("exposure")) obj.optInt("exposure") else null
         return VideoControlMsg(
             enabled = obj.optBoolean("enabled", false),
-            facing = if (facing == CAMERA_FRONT) CAMERA_FRONT else CAMERA_BACK
+            facing = if (facing == CAMERA_FRONT) CAMERA_FRONT else CAMERA_BACK,
+            quality = quality,
+            exposure = exposure
         )
     }
 
     fun encodeVideoState(state: VideoStateMsg): ByteArray {
+        val qArr = JSONArray()
+        for (q in state.availableQualities) {
+            qArr.put(JSONObject().put("id", q.id).put("label", q.label))
+        }
         val obj = JSONObject()
             .put("available", state.available)
             .put("active", state.active)
             .put("facing", state.facing)
+            .put("quality", state.quality)
+            .put("activeResolution", state.activeResolution)
+            .put("availableQualities", qArr)
+            .put("exposureMin", state.exposureMin)
+            .put("exposureMax", state.exposureMax)
+            .put("exposureCurrent", state.exposureCurrent)
         if (!state.error.isNullOrBlank()) {
             obj.put("error", state.error)
         }
@@ -407,13 +466,90 @@ object Protocol {
     fun decodeVideoState(bytes: ByteArray): VideoStateMsg {
         val obj = JSONObject(String(bytes, Charsets.UTF_8))
         val facing = obj.optString("facing", CAMERA_BACK)
+        val qArr = obj.optJSONArray("availableQualities")
+        val qualities = ArrayList<QualityOption>()
+        if (qArr != null) {
+            for (i in 0 until qArr.length()) {
+                val item = qArr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "")
+                val label = item.optString("label", "")
+                if (id.isNotEmpty() && label.isNotEmpty()) {
+                    qualities.add(QualityOption(id, label))
+                }
+            }
+        }
         return VideoStateMsg(
             available = obj.optBoolean("available", false),
             active = obj.optBoolean("active", false),
             facing = if (facing == CAMERA_FRONT) CAMERA_FRONT else CAMERA_BACK,
+            quality = obj.optString("quality", QUALITY_AUTO),
+            activeResolution = obj.optString("activeResolution", ""),
+            availableQualities = qualities,
+            exposureMin = obj.optInt("exposureMin", 0),
+            exposureMax = obj.optInt("exposureMax", 0),
+            exposureCurrent = obj.optInt("exposureCurrent", 0),
             error = obj.optString("error", "").ifBlank { null }
         )
     }
+
+    // --- Remote Child Screen Brightness / Night-Light Helpers ---
+
+    data class ChildLightControlMsg(
+        val brightness: Int,
+        val temporary: Boolean,
+        val durationSec: Int = 30
+    )
+
+    data class ChildLightStateMsg(
+        val brightness: Int,
+        val temporary: Boolean
+    )
+
+    fun encodeChildLightControl(brightness: Int, temporary: Boolean, durationSec: Int = 30): ByteArray {
+        return JSONObject()
+            .put("brightness", brightness.coerceIn(0, 100))
+            .put("temporary", temporary)
+            .put("durationSec", durationSec.coerceIn(5, 300))
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeChildLightControl(bytes: ByteArray): ChildLightControlMsg {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        return ChildLightControlMsg(
+            brightness = obj.optInt("brightness", 0).coerceIn(0, 100),
+            temporary = obj.optBoolean("temporary", true),
+            durationSec = obj.optInt("durationSec", 30).coerceIn(5, 300)
+        )
+    }
+
+    fun encodeChildLightState(brightness: Int, temporary: Boolean): ByteArray {
+        return JSONObject()
+            .put("brightness", brightness.coerceIn(0, 100))
+            .put("temporary", temporary)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeChildLightState(bytes: ByteArray): ChildLightStateMsg {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        return ChildLightStateMsg(
+            brightness = obj.optInt("brightness", 0).coerceIn(0, 100),
+            temporary = obj.optBoolean("temporary", true)
+        )
+    }
+
+    // --- Talk-to-Baby-Room State Helpers ---
+
+    fun encodeChildSpeakState(active: Boolean): ByteArray {
+        return JSONObject().put("active", active).toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeChildSpeakState(bytes: ByteArray): Boolean {
+        return JSONObject(String(bytes, Charsets.UTF_8)).optBoolean("active", false)
+    }
+
+    // --- Wire I/O (1-byte type + 4-byte unsigned length + payload) ---
 
     @Throws(IOException::class)
     fun writeMagicHeader(out: OutputStream) {
@@ -434,9 +570,11 @@ object Protocol {
 
     @Throws(IOException::class)
     fun writeFrame(out: OutputStream, type: Byte, payload: ByteArray, length: Int = payload.size) {
-        require(length in 0..65535) { "Frame payload length out of range: $length" }
+        require(length in 0..MAX_FRAME_BYTES) { "Frame payload length out of range: $length" }
         val header = byteArrayOf(
             type,
+            ((length ushr 24) and 0xFF).toByte(),
+            ((length ushr 16) and 0xFF).toByte(),
             ((length ushr 8) and 0xFF).toByte(),
             (length and 0xFF).toByte()
         )
@@ -454,7 +592,10 @@ object Protocol {
         } catch (e: EOFException) {
             return null
         }
-        val length = input.readUnsignedShort()
+        val length = input.readInt()
+        if (length < 0 || length > MAX_FRAME_BYTES) {
+            throw IOException("Invalid frame payload length: $length")
+        }
         val payload = if (length == 0) EMPTY_PAYLOAD else ByteArray(length).also { input.readFully(it) }
         return Frame(typeByte, payload)
     }

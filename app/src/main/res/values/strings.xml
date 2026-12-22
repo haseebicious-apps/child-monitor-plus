@@ -172,4 +172,27 @@
     <string name="cameraFront">Front</string>
     <string name="cameraNotEnabledOnChild">Enable Remote Camera on the child device first.</string>
     <string name="waitingForVideo">Starting camera…</string>
+
+    <!-- Camera quality, exposure, zoom, child night-light, and Talk-to-Baby -->
+    <string name="videoSettings">Video Controls</string>
+    <string name="hideControls">Hide Controls</string>
+    <string name="qualityLabel">Quality</string>
+    <string name="qualityAuto">Auto (Best)</string>
+    <string name="qualityLow">Low</string>
+    <string name="qualityMedium">Medium</string>
+    <string name="qualityHigh">High</string>
+    <string name="qualityMax">Max</string>
+    <string name="exposureLabel">Exposure (Dark Room)</string>
+    <string name="childLightLabel">Child Screen Light</string>
+    <string name="childLightOff">Off</string>
+    <string name="childLightTemporary">Auto-off (30s)</string>
+    <string name="childLightPermanent">Keep On</string>
+    <string name="childLightActiveBanner">Night-light active (%1$d%%) — tap to dim</string>
+    <string name="zoomHint">Pinch to zoom • Double-tap to reset</string>
+    <string name="talkToBabyUnlock">Talk to Baby Room</string>
+    <string name="talkToBabyHold">Hold to Speak to Baby Room</string>
+    <string name="talkToBabySpeaking">Speaking to Baby Room…</string>
+    <string name="talkToBabyWarning">Audio plays out of the child device\'s speaker. Release to stop.</string>
+    <string name="parentSpeakingToBaby">%1$s is speaking to Baby Room…</string>
+    <string name="lock">Lock</string>
 </resources>

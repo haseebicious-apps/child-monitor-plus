@@ -95,6 +95,12 @@ class ListenService : Service() {
         val isMicMuted: Boolean = false
     )
 
+    data class IncomingSpeaker(
+        val id: String,
+        val name: String,
+        val mode: String = Protocol.INTERCOM_MODE_PTT
+    )
+
     data class ListenState(
         val status: Status,
         val childId: String,
@@ -109,12 +115,21 @@ class ListenService : Service() {
         val retryAfterSec: Int = 0,
         val disconnectReason: String? = null,
         val pttTargetId: String? = null,
-        val incomingSpeakers: Map<String, String> = emptyMap(),
+        val incomingSpeakers: Map<String, IncomingSpeaker> = emptyMap(),
         val callState: CallState = CallState(),
         val isAlarmActive: Boolean = false,
         val cameraAvailable: Boolean = false,
         val videoEnabled: Boolean = false,
-        val cameraFacing: String = Protocol.CAMERA_BACK
+        val cameraFacing: String = Protocol.CAMERA_BACK,
+        val videoQuality: String = Protocol.QUALITY_AUTO,
+        val activeVideoResolution: String = "",
+        val availableVideoQualities: List<Protocol.QualityOption> = emptyList(),
+        val exposureMin: Int = 0,
+        val exposureMax: Int = 0,
+        val exposureCurrent: Int = 0,
+        val childLightBrightness: Int = 0,
+        val childLightTemporary: Boolean = true,
+        val isSpeakingToChild: Boolean = false
     )
 
     private val binder: IBinder = ListenBinder()
@@ -159,6 +174,10 @@ class ListenService : Service() {
     @Volatile
     private var desiredCameraFacing: String = Protocol.CAMERA_BACK
     @Volatile
+    private var desiredVideoQuality: String = Protocol.QUALITY_AUTO
+    @Volatile
+    private var desiredExposure: Int? = null
+    @Volatile
     private var lastAudioReceivedMs: Long = 0L
 
     @Volatile
@@ -191,6 +210,7 @@ class ListenService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = DevicePrefs(this)
+        desiredVideoQuality = prefs.preferredVideoQuality
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         createNotificationChannels()
@@ -261,7 +281,7 @@ class ListenService : Service() {
         stopDisconnectAlarm()
     }
 
-    // --- Remote Camera Controls ---
+    // --- Remote Camera, Exposure, Quality & Child Night-Light Controls ---
 
     fun toggleRemoteCamera() {
         val s = currentState
@@ -272,11 +292,11 @@ class ListenService : Service() {
         }
         val nextEnabled = !wantVideo.get()
         wantVideo.set(nextEnabled)
-        updateState(s.copy(videoEnabled = nextEnabled))
+        updateState(s.copy(videoEnabled = nextEnabled, videoQuality = desiredVideoQuality))
         enqueueControlOutbound(
             Protocol.Frame(
                 Protocol.FRAME_VIDEO_CONTROL,
-                Protocol.encodeVideoControl(nextEnabled, desiredCameraFacing)
+                Protocol.encodeVideoControl(nextEnabled, desiredCameraFacing, desiredVideoQuality, desiredExposure)
             )
         )
     }
@@ -290,13 +310,99 @@ class ListenService : Service() {
             Protocol.CAMERA_BACK
         }
         desiredCameraFacing = nextFacing
-        updateState(s.copy(cameraFacing = nextFacing))
+        desiredExposure = null
+        updateState(s.copy(cameraFacing = nextFacing, exposureCurrent = 0))
         enqueueControlOutbound(
             Protocol.Frame(
                 Protocol.FRAME_VIDEO_CONTROL,
-                Protocol.encodeVideoControl(true, nextFacing)
+                Protocol.encodeVideoControl(true, nextFacing, desiredVideoQuality, null)
             )
         )
+    }
+
+    fun setVideoQuality(qualityId: String) {
+        desiredVideoQuality = qualityId
+        prefs.preferredVideoQuality = qualityId
+        val s = currentState
+        updateState(s.copy(videoQuality = qualityId))
+        if (s.status == Status.LISTENING && wantVideo.get()) {
+            enqueueControlOutbound(
+                Protocol.Frame(
+                    Protocol.FRAME_VIDEO_CONTROL,
+                    Protocol.encodeVideoControl(true, desiredCameraFacing, qualityId, desiredExposure)
+                )
+            )
+        }
+    }
+
+    fun setCameraExposure(exposureValue: Int) {
+        val s = currentState
+        if (s.exposureMin >= s.exposureMax) return
+        val clamped = exposureValue.coerceIn(s.exposureMin, s.exposureMax)
+        if (desiredExposure == clamped && s.exposureCurrent == clamped) return
+        desiredExposure = clamped
+        updateState(s.copy(exposureCurrent = clamped))
+        if (s.status == Status.LISTENING && wantVideo.get()) {
+            enqueueControlOutbound(
+                Protocol.Frame(
+                    Protocol.FRAME_VIDEO_CONTROL,
+                    Protocol.encodeVideoControl(true, desiredCameraFacing, desiredVideoQuality, clamped)
+                )
+            )
+        }
+    }
+
+    fun setChildLight(brightnessPercent: Int, temporary: Boolean) {
+        val s = currentState
+        if (s.status != Status.LISTENING) return
+        val clamped = brightnessPercent.coerceIn(0, 100)
+        updateState(
+            s.copy(
+                childLightBrightness = clamped,
+                childLightTemporary = temporary
+            )
+        )
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CHILD_LIGHT_CONTROL,
+                Protocol.encodeChildLightControl(clamped, temporary, durationSec = 30)
+            )
+        )
+    }
+
+    // --- Two-Step Talk-to-Baby-Room Controls (plays on Child Speaker + relays to Other Parents) ---
+
+    fun startSpeakToChild(): Boolean {
+        val s = currentState
+        if (s.status != Status.LISTENING) return false
+        if (!hasRecordAudioPermission()) return false
+        if (s.callState.status == CallStatus.ACTIVE) return false
+
+        stopPtt()
+        updateState(currentState.copy(isSpeakingToChild = true))
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CHILD_SPEAK_STATE,
+                Protocol.encodeChildSpeakState(active = true)
+            )
+        )
+        startIntercomMic(CHILD_SPEAK_TARGET)
+        return true
+    }
+
+    fun stopSpeakToChild() {
+        val s = currentState
+        if (!s.isSpeakingToChild) return
+        updateState(s.copy(isSpeakingToChild = false))
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CHILD_SPEAK_STATE,
+                Protocol.encodeChildSpeakState(active = false)
+            )
+        )
+        if (s.callState.status != CallStatus.ACTIVE && s.pttTargetId == null) {
+            stopIntercomMic()
+        }
     }
 
     // --- Parent-to-Parent Walkie-Talkie (PTT) Controls ---
@@ -307,7 +413,8 @@ class ListenService : Service() {
         if (!hasRecordAudioPermission()) return false
         if (s.callState.status == CallStatus.ACTIVE) return false
 
-        updateState(s.copy(pttTargetId = targetId))
+        stopSpeakToChild()
+        updateState(currentState.copy(pttTargetId = targetId))
         enqueueControlOutbound(
             Protocol.Frame(
                 Protocol.FRAME_INTERCOM_STATE,
@@ -328,7 +435,7 @@ class ListenService : Service() {
                 Protocol.encodeClientIntercomState(target, active = false, mode = Protocol.INTERCOM_MODE_PTT)
             )
         )
-        if (s.callState.status != CallStatus.ACTIVE) {
+        if (s.callState.status != CallStatus.ACTIVE && !s.isSpeakingToChild) {
             stopIntercomMic()
         }
     }
@@ -341,9 +448,10 @@ class ListenService : Service() {
         if (!hasRecordAudioPermission()) return false
         if (s.callState.status != CallStatus.NONE) return false
 
+        stopSpeakToChild()
         stopPtt()
         updateState(
-            s.copy(
+            currentState.copy(
                 callState = CallState(
                     status = CallStatus.OUTGOING_RINGING,
                     peerId = peerId,
@@ -380,9 +488,10 @@ class ListenService : Service() {
         if (!hasRecordAudioPermission()) return false
 
         notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
+        stopSpeakToChild()
         stopPtt()
         updateState(
-            s.copy(
+            currentState.copy(
                 callState = call.copy(status = CallStatus.ACTIVE, isMicMuted = false)
             )
         )
@@ -557,8 +666,17 @@ class ListenService : Service() {
                 if (read > 0) {
                     val encoded = AudioCodecDefines.CODEC.encode(pcmBuffer, read, ulawBuffer, 0)
                     if (encoded > 0) {
-                        val payload = Protocol.encodeIntercomAudio(target, ulawBuffer, encoded)
-                        enqueueAudioOutbound(Protocol.Frame(Protocol.FRAME_INTERCOM_AUDIO, payload))
+                        if (target == CHILD_SPEAK_TARGET) {
+                            enqueueAudioOutbound(
+                                Protocol.Frame(
+                                    Protocol.FRAME_CHILD_SPEAK_AUDIO,
+                                    ulawBuffer.copyOf(encoded)
+                                )
+                            )
+                        } else {
+                            val payload = Protocol.encodeIntercomAudio(target, ulawBuffer, encoded)
+                            enqueueAudioOutbound(Protocol.Frame(Protocol.FRAME_INTERCOM_AUDIO, payload))
+                        }
                     }
                 } else if (read < 0) {
                     break
@@ -619,7 +737,8 @@ class ListenService : Service() {
                 port = port,
                 allListeners = emptyList(),
                 otherListeners = emptyList(),
-                isMuted = muted.get()
+                isMuted = muted.get(),
+                videoQuality = desiredVideoQuality
             )
         )
 
@@ -656,6 +775,7 @@ class ListenService : Service() {
                     pinError = null,
                     disconnectReason = null,
                     pttTargetId = null,
+                    isSpeakingToChild = false,
                     incomingSpeakers = emptyMap(),
                     callState = CallState(),
                     isAlarmActive = alarmRunning.get()
@@ -700,6 +820,7 @@ class ListenService : Service() {
                             pinError = outcome.errorMessage,
                             retryAfterSec = outcome.retryAfterSec,
                             pttTargetId = null,
+                            isSpeakingToChild = false,
                             incomingSpeakers = emptyMap(),
                             callState = CallState(),
                             isAlarmActive = false
@@ -717,6 +838,7 @@ class ListenService : Service() {
                             otherListeners = emptyList(),
                             disconnectReason = outcome.reason,
                             pttTargetId = null,
+                            isSpeakingToChild = false,
                             incomingSpeakers = emptyMap(),
                             callState = CallState(),
                             isAlarmActive = alarmRunning.get()
@@ -736,6 +858,7 @@ class ListenService : Service() {
                                 otherListeners = emptyList(),
                                 disconnectReason = outcome.reason,
                                 pttTargetId = null,
+                                isSpeakingToChild = false,
                                 incomingSpeakers = emptyMap(),
                                 callState = CallState(),
                                 isAlarmActive = alarmRunning.get()
@@ -806,7 +929,7 @@ class ListenService : Service() {
             // 1. Verify magic header
             if (!Protocol.readAndVerifyMagicHeader(input)) {
                 return AttemptOutcome.ProtocolMismatch(
-                    "Device on $address:$port is not running Child Monitor v2"
+                    "Device on $address:$port needs Child Monitor Plus v2.4+"
                 )
             }
 
@@ -946,7 +1069,11 @@ class ListenService : Service() {
                     isAlarmActive = false,
                     cameraAvailable = hello.cameraAvailable,
                     videoEnabled = wantVideo.get(),
-                    cameraFacing = desiredCameraFacing
+                    cameraFacing = desiredCameraFacing,
+                    videoQuality = desiredVideoQuality,
+                    childLightBrightness = hello.lightBrightness,
+                    childLightTemporary = hello.lightTemporary,
+                    isSpeakingToChild = false
                 )
             )
 
@@ -955,7 +1082,7 @@ class ListenService : Service() {
                 enqueueControlOutbound(
                     Protocol.Frame(
                         Protocol.FRAME_VIDEO_CONTROL,
-                        Protocol.encodeVideoControl(true, desiredCameraFacing)
+                        Protocol.encodeVideoControl(true, desiredCameraFacing, desiredVideoQuality, desiredExposure)
                     )
                 )
             }
@@ -1000,6 +1127,10 @@ class ListenService : Service() {
 
                     Protocol.FRAME_VIDEO_STATE -> {
                         handleIncomingVideoState(frame.payload)
+                    }
+
+                    Protocol.FRAME_CHILD_LIGHT_STATE -> {
+                        handleIncomingChildLightState(frame.payload)
                     }
 
                     Protocol.FRAME_INTERCOM_AUDIO -> {
@@ -1102,7 +1233,7 @@ class ListenService : Service() {
             val s = currentState
             val speakers = s.incomingSpeakers.toMutableMap()
             if (msg.active) {
-                speakers[msg.peerId] = msg.peerName
+                speakers[msg.peerId] = IncomingSpeaker(msg.peerId, msg.peerName, msg.mode)
             } else {
                 speakers.remove(msg.peerId)
             }
@@ -1263,6 +1394,9 @@ class ListenService : Service() {
         try {
             val vs = Protocol.decodeVideoState(payload)
             desiredCameraFacing = vs.facing
+            if (vs.exposureMin < vs.exposureMax) {
+                desiredExposure = vs.exposureCurrent
+            }
             if (!vs.available) {
                 wantVideo.set(false)
             }
@@ -1270,7 +1404,13 @@ class ListenService : Service() {
                 currentState.copy(
                     cameraAvailable = vs.available,
                     videoEnabled = wantVideo.get() && vs.available,
-                    cameraFacing = vs.facing
+                    cameraFacing = vs.facing,
+                    videoQuality = desiredVideoQuality,
+                    activeVideoResolution = vs.activeResolution,
+                    availableVideoQualities = vs.availableQualities,
+                    exposureMin = vs.exposureMin,
+                    exposureMax = vs.exposureMax,
+                    exposureCurrent = vs.exposureCurrent
                 )
             )
             if (!vs.error.isNullOrBlank()) {
@@ -1280,6 +1420,20 @@ class ListenService : Service() {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to parse video state", e)
+        }
+    }
+
+    private fun handleIncomingChildLightState(payload: ByteArray) {
+        try {
+            val ls = Protocol.decodeChildLightState(payload)
+            updateState(
+                currentState.copy(
+                    childLightBrightness = ls.brightness,
+                    childLightTemporary = ls.temporary
+                )
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse child light state", e)
         }
     }
 
@@ -1546,8 +1700,18 @@ class ListenService : Service() {
                 getString(R.string.inCallWith, state.callState.peerName)
             state.callState.status == CallStatus.INCOMING_RINGING ->
                 getString(R.string.incomingCallTitle, state.callState.peerName)
-            state.incomingSpeakers.isNotEmpty() ->
-                getString(R.string.parentIsTalking, state.incomingSpeakers.values.joinToString(", "))
+            state.isSpeakingToChild ->
+                getString(R.string.talkToBabySpeaking)
+            state.incomingSpeakers.isNotEmpty() -> {
+                val babySpeakers = state.incomingSpeakers.values.filter {
+                    it.mode == Protocol.INTERCOM_MODE_CHILD_SPEAK
+                }
+                if (babySpeakers.isNotEmpty()) {
+                    getString(R.string.parentSpeakingToBaby, babySpeakers.joinToString(", ") { it.name })
+                } else {
+                    getString(R.string.parentIsTalking, state.incomingSpeakers.values.joinToString(", ") { it.name })
+                }
+            }
             state.status == Status.CONNECTING || state.status == Status.AUTHENTICATING ->
                 getString(R.string.listenNotificationConnecting, name)
             state.status == Status.PIN_REQUIRED ->
@@ -1681,5 +1845,6 @@ class ListenService : Service() {
         private const val MAX_INITIAL_ATTEMPTS = 3
         private const val OUTAGE_ALARM_DELAY_MS = 3_500L
         private const val ALARM_REPEAT_INTERVAL_MS = 7_000L
+        private const val CHILD_SPEAK_TARGET = "__CHILD_ROOM__"
     }
 }

@@ -29,7 +29,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.text.InputFilter
 import android.text.InputType
 import android.util.Log
@@ -39,8 +41,8 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -49,6 +51,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 
 class ListenActivity : AppCompatActivity() {
 
@@ -82,15 +85,49 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var cameraControlsRow: View
     private lateinit var cameraToggleButton: Button
     private lateinit var cameraFlipButton: Button
+    private lateinit var videoSettingsToggleButton: Button
+    private lateinit var videoSettingsPanel: View
+    private lateinit var videoQualityRow: View
+    private lateinit var qualityPickerButton: Button
+    private lateinit var exposureSection: View
+    private lateinit var exposureValueText: TextView
+    private lateinit var exposureSeekBar: SeekBar
+    private lateinit var childLightValueText: TextView
+    private lateinit var childLightSeekBar: SeekBar
+    private lateinit var childLightModeText: TextView
+    private lateinit var childLightPermanentSwitch: MaterialSwitch
     private lateinit var remoteVideoContainer: View
-    private lateinit var remoteVideoView: ImageView
+    private lateinit var remoteVideoView: ZoomableImageView
     private lateinit var waitingForVideoText: View
+    private lateinit var videoResolutionBadge: TextView
+    private lateinit var zoomHintText: View
     private lateinit var volumeView: VolumeView
+    private lateinit var talkToBabyUnlockButton: Button
+    private lateinit var talkToBabyArmedCard: View
+    private lateinit var talkToBabyHoldButton: Button
+    private lateinit var talkToBabyLockButton: Button
     private lateinit var muteButton: Button
     private lateinit var reconnectButton: Button
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private var currentVideoBitmap: Bitmap? = null
     private var lastVideoVisible: Boolean = false
+    private var videoSettingsExpanded: Boolean = false
+    private var talkToBabyArmed: Boolean = false
+    private var hasShownZoomHintThisSession: Boolean = false
+    private var isTrackingExposure: Boolean = false
+    private var isTrackingLight: Boolean = false
+    private var suppressControlCallbacks: Boolean = false
+    private var lastExposureMin: Int = 0
+    private var lastExposureMax: Int = 0
+
+    private val autoLockTalkToBabyRunnable = Runnable {
+        lockTalkToBaby()
+    }
+
+    private val hideZoomHintRunnable = Runnable {
+        zoomHintText.visibility = View.GONE
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -136,10 +173,27 @@ class ListenActivity : AppCompatActivity() {
         cameraControlsRow = findViewById(R.id.cameraControlsRow)
         cameraToggleButton = findViewById(R.id.cameraToggleButton)
         cameraFlipButton = findViewById(R.id.cameraFlipButton)
+        videoSettingsToggleButton = findViewById(R.id.videoSettingsToggleButton)
+        videoSettingsPanel = findViewById(R.id.videoSettingsPanel)
+        videoQualityRow = findViewById(R.id.videoQualityRow)
+        qualityPickerButton = findViewById(R.id.qualityPickerButton)
+        exposureSection = findViewById(R.id.exposureSection)
+        exposureValueText = findViewById(R.id.exposureValueText)
+        exposureSeekBar = findViewById(R.id.exposureSeekBar)
+        childLightValueText = findViewById(R.id.childLightValueText)
+        childLightSeekBar = findViewById(R.id.childLightSeekBar)
+        childLightModeText = findViewById(R.id.childLightModeText)
+        childLightPermanentSwitch = findViewById(R.id.childLightPermanentSwitch)
         remoteVideoContainer = findViewById(R.id.remoteVideoContainer)
         remoteVideoView = findViewById(R.id.remoteVideoView)
         waitingForVideoText = findViewById(R.id.waitingForVideoText)
+        videoResolutionBadge = findViewById(R.id.videoResolutionBadge)
+        zoomHintText = findViewById(R.id.zoomHintText)
         volumeView = findViewById(R.id.volume)
+        talkToBabyUnlockButton = findViewById(R.id.talkToBabyUnlockButton)
+        talkToBabyArmedCard = findViewById(R.id.talkToBabyArmedCard)
+        talkToBabyHoldButton = findViewById(R.id.talkToBabyHoldButton)
+        talkToBabyLockButton = findViewById(R.id.talkToBabyLockButton)
         muteButton = findViewById(R.id.muteButton)
         reconnectButton = findViewById(R.id.reconnectButton)
 
@@ -152,8 +206,74 @@ class ListenActivity : AppCompatActivity() {
         }
 
         cameraFlipButton.setOnClickListener {
+            remoteVideoView.resetZoom()
             listenService?.flipRemoteCamera()
         }
+
+        videoSettingsToggleButton.setOnClickListener {
+            videoSettingsExpanded = !videoSettingsExpanded
+            listenService?.getCurrentState()?.let { renderVideoControlsPanel(it) }
+        }
+
+        qualityPickerButton.setOnClickListener {
+            showQualityPickerDialog()
+        }
+
+        exposureSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (suppressControlCallbacks || !fromUser) return
+                val ev = lastExposureMin + progress
+                exposureValueText.text = formatExposure(ev)
+                listenService?.setCameraExposure(ev)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isTrackingExposure = true
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isTrackingExposure = false
+            }
+        })
+
+        childLightSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (suppressControlCallbacks || !fromUser) return
+                childLightValueText.text = formatLightPercent(progress)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isTrackingLight = true
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isTrackingLight = false
+                val percent = seekBar?.progress ?: 0
+                val temporary = !childLightPermanentSwitch.isChecked
+                listenService?.setChildLight(percent, temporary)
+            }
+        })
+
+        childLightPermanentSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            childLightModeText.setText(
+                if (isChecked) R.string.childLightPermanent else R.string.childLightTemporary
+            )
+            val percent = childLightSeekBar.progress
+            if (percent > 0) {
+                listenService?.setChildLight(percent, temporary = !isChecked)
+            }
+        }
+
+        talkToBabyUnlockButton.setOnClickListener {
+            armTalkToBaby()
+        }
+
+        talkToBabyLockButton.setOnClickListener {
+            lockTalkToBaby()
+        }
+
+        attachTalkToBabyTouch(talkToBabyHoldButton)
 
         muteButton.setOnClickListener {
             listenService?.toggleMute()
@@ -204,8 +324,10 @@ class ListenActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        // Never leave Push-to-Talk mic stuck on if user switches apps mid-press
+        // Never leave Push-to-Talk or Talk-to-Baby mic stuck on if user switches apps mid-press
         listenService?.stopPtt()
+        listenService?.stopSpeakToChild()
+        lockTalkToBaby()
         super.onPause()
     }
 
@@ -218,9 +340,11 @@ class ListenActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
         dismissPinDialog()
         clearVideoBitmap()
         listenService?.stopPtt()
+        listenService?.stopSpeakToChild()
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
         listenService?.onVideoFrame = null
@@ -300,6 +424,57 @@ class ListenActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachTalkToBabyTouch(button: Button) {
+        button.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    uiHandler.removeCallbacks(autoLockTalkToBabyRunnable)
+                    if (!hasMicPermission()) {
+                        pendingMicAction = null
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            REQ_MIC_FOR_INTERCOM
+                        )
+                    } else {
+                        listenService?.startSpeakToChild()
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    listenService?.stopSpeakToChild()
+                    if (talkToBabyArmed) {
+                        uiHandler.removeCallbacks(autoLockTalkToBabyRunnable)
+                        uiHandler.postDelayed(autoLockTalkToBabyRunnable, TALK_TO_BABY_REARM_LOCK_MS)
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun armTalkToBaby() {
+        talkToBabyArmed = true
+        uiHandler.removeCallbacks(autoLockTalkToBabyRunnable)
+        uiHandler.postDelayed(autoLockTalkToBabyRunnable, TALK_TO_BABY_AUTO_LOCK_MS)
+        listenService?.getCurrentState()?.let { renderTalkToBabyUi(it) }
+    }
+
+    private fun lockTalkToBaby() {
+        uiHandler.removeCallbacks(autoLockTalkToBabyRunnable)
+        if (talkToBabyArmed) {
+            talkToBabyArmed = false
+            listenService?.stopSpeakToChild()
+            listenService?.getCurrentState()?.let { renderTalkToBabyUi(it) }
+        }
+    }
+
     private fun startAndBindService(launchIntent: Intent?) {
         val serviceIntent = Intent(this, ListenService::class.java)
         val address = launchIntent?.getStringExtra(ListenService.EXTRA_ADDRESS)
@@ -327,10 +502,12 @@ class ListenActivity : AppCompatActivity() {
     }
 
     private fun stopServiceAndFinish() {
+        uiHandler.removeCallbacksAndMessages(null)
         dismissPinDialog()
         clearVideoBitmap()
         listenService?.endCall()
         listenService?.stopPtt()
+        listenService?.stopSpeakToChild()
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
         listenService?.onVideoFrame = null
@@ -404,6 +581,8 @@ class ListenActivity : AppCompatActivity() {
                 renderCallBanner(state)
                 renderOtherParents(state)
                 renderCameraUi(state)
+                renderVideoControlsPanel(state)
+                renderTalkToBabyUi(state)
             }
 
             ListenService.Status.RECONNECTING -> {
@@ -438,6 +617,9 @@ class ListenActivity : AppCompatActivity() {
         callBannerCard.visibility = View.GONE
         otherListenersCard.visibility = View.GONE
         cameraControlsRow.visibility = View.GONE
+        videoSettingsPanel.visibility = View.GONE
+        talkToBabyUnlockButton.visibility = View.GONE
+        talkToBabyArmedCard.visibility = View.GONE
         setVideoVisible(false)
     }
 
@@ -454,11 +636,132 @@ class ListenActivity : AppCompatActivity() {
                 getString(R.string.cameraBack)
             }
             cameraFlipButton.text = "${getString(R.string.flipCamera)} ($nextLabel)"
+            if (state.activeVideoResolution.isNotBlank()) {
+                videoResolutionBadge.text = state.activeVideoResolution
+                videoResolutionBadge.visibility = View.VISIBLE
+            } else {
+                videoResolutionBadge.visibility = View.GONE
+            }
             setVideoVisible(true)
         } else {
             cameraFlipButton.visibility = View.GONE
+            videoResolutionBadge.visibility = View.GONE
             setVideoVisible(false)
         }
+    }
+
+    private fun renderVideoControlsPanel(state: ListenService.ListenState) {
+        val controlsLabel = if (videoSettingsExpanded) {
+            getString(R.string.hideControls)
+        } else if (state.childLightBrightness > 0) {
+            "${getString(R.string.videoSettings)} (${state.childLightBrightness}%)"
+        } else {
+            getString(R.string.videoSettings)
+        }
+        videoSettingsToggleButton.text = controlsLabel
+
+        if (!videoSettingsExpanded || state.status != ListenService.Status.LISTENING) {
+            videoSettingsPanel.visibility = View.GONE
+            return
+        }
+        videoSettingsPanel.visibility = View.VISIBLE
+
+        val videoLive = state.videoEnabled && state.cameraAvailable
+        videoQualityRow.visibility = if (videoLive) View.VISIBLE else View.GONE
+        if (videoLive) {
+            qualityPickerButton.text = "${resolveQualityLabel(state)} ▾"
+        }
+
+        val hasExposureRange = videoLive && state.exposureMin < state.exposureMax
+        exposureSection.visibility = if (hasExposureRange) View.VISIBLE else View.GONE
+        if (hasExposureRange) {
+            lastExposureMin = state.exposureMin
+            lastExposureMax = state.exposureMax
+            if (!isTrackingExposure) {
+                suppressControlCallbacks = true
+                exposureSeekBar.max = (state.exposureMax - state.exposureMin).coerceAtLeast(1)
+                exposureSeekBar.progress = (state.exposureCurrent - state.exposureMin)
+                    .coerceIn(0, exposureSeekBar.max)
+                exposureValueText.text = formatExposure(state.exposureCurrent)
+                suppressControlCallbacks = false
+            }
+        }
+
+        if (!isTrackingLight) {
+            suppressControlCallbacks = true
+            childLightSeekBar.progress = state.childLightBrightness.coerceIn(0, 100)
+            childLightValueText.text = formatLightPercent(state.childLightBrightness)
+            val isPermanent = !state.childLightTemporary
+            childLightPermanentSwitch.isChecked = isPermanent
+            childLightModeText.setText(
+                if (isPermanent) R.string.childLightPermanent else R.string.childLightTemporary
+            )
+            suppressControlCallbacks = false
+        }
+    }
+
+    private fun renderTalkToBabyUi(state: ListenService.ListenState) {
+        if (state.status != ListenService.Status.LISTENING) {
+            talkToBabyUnlockButton.visibility = View.GONE
+            talkToBabyArmedCard.visibility = View.GONE
+            return
+        }
+        val inActiveCall = state.callState.status == ListenService.CallStatus.ACTIVE
+        if (talkToBabyArmed && !inActiveCall) {
+            talkToBabyUnlockButton.visibility = View.GONE
+            talkToBabyArmedCard.visibility = View.VISIBLE
+            talkToBabyHoldButton.isEnabled = true
+            talkToBabyHoldButton.setText(
+                if (state.isSpeakingToChild) R.string.talkToBabySpeaking else R.string.talkToBabyHold
+            )
+        } else {
+            if (inActiveCall) {
+                talkToBabyArmed = false
+            }
+            talkToBabyArmedCard.visibility = View.GONE
+            talkToBabyUnlockButton.visibility = View.VISIBLE
+            talkToBabyUnlockButton.isEnabled = !inActiveCall
+        }
+    }
+
+    private fun showQualityPickerDialog() {
+        val state = listenService?.getCurrentState() ?: return
+        val options = if (state.availableVideoQualities.isNotEmpty()) {
+            state.availableVideoQualities
+        } else {
+            listOf(Protocol.QualityOption(Protocol.QUALITY_AUTO, getString(R.string.qualityAuto)))
+        }
+        val labels = options.map { it.label }.toTypedArray()
+        val currentIdx = options.indexOfFirst { it.id == state.videoQuality }.coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.qualityLabel)
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = options.getOrNull(which)
+                if (chosen != null) {
+                    listenService?.setVideoQuality(chosen.id)
+                }
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun resolveQualityLabel(state: ListenService.ListenState): String {
+        val match = state.availableVideoQualities.firstOrNull { it.id == state.videoQuality }
+        if (match != null) return match.label
+        return when (state.videoQuality) {
+            Protocol.QUALITY_LOW -> getString(R.string.qualityLow)
+            Protocol.QUALITY_MEDIUM -> getString(R.string.qualityMedium)
+            Protocol.QUALITY_HIGH -> getString(R.string.qualityHigh)
+            Protocol.QUALITY_MAX -> getString(R.string.qualityMax)
+            else -> getString(R.string.qualityAuto)
+        }
+    }
+
+    private fun formatExposure(ev: Int): String = if (ev > 0) "+$ev" else "$ev"
+
+    private fun formatLightPercent(percent: Int): String {
+        return if (percent <= 0) getString(R.string.childLightOff) else "$percent%"
     }
 
     private fun setVideoVisible(visible: Boolean) {
@@ -468,10 +771,15 @@ class ListenActivity : AppCompatActivity() {
         if (visible) {
             remoteVideoContainer.visibility = View.VISIBLE
             waitingForVideoText.visibility = View.VISIBLE
-            lp.height = (72 * resources.displayMetrics.density).toInt()
+            hasShownZoomHintThisSession = false
+            zoomHintText.visibility = View.GONE
+            lp.height = (64 * resources.displayMetrics.density).toInt()
             lp.weight = 0f
         } else {
+            uiHandler.removeCallbacks(hideZoomHintRunnable)
             remoteVideoContainer.visibility = View.GONE
+            zoomHintText.visibility = View.GONE
+            remoteVideoView.resetZoom()
             clearVideoBitmap()
             lp.height = 0
             lp.weight = 1f
@@ -485,9 +793,15 @@ class ListenActivity : AppCompatActivity() {
             return
         }
         waitingForVideoText.visibility = View.GONE
+        if (!hasShownZoomHintThisSession) {
+            hasShownZoomHintThisSession = true
+            zoomHintText.visibility = View.VISIBLE
+            uiHandler.removeCallbacks(hideZoomHintRunnable)
+            uiHandler.postDelayed(hideZoomHintRunnable, ZOOM_HINT_DURATION_MS)
+        }
         val prev = currentVideoBitmap
         currentVideoBitmap = bitmap
-        remoteVideoView.setImageBitmap(bitmap)
+        remoteVideoView.setVideoBitmap(bitmap)
         if (prev != null && prev !== bitmap && !prev.isRecycled) {
             prev.recycle()
         }
@@ -505,8 +819,30 @@ class ListenActivity : AppCompatActivity() {
         if (state.incomingSpeakers.isEmpty()) {
             incomingSpeakerBanner.visibility = View.GONE
         } else {
-            val names = state.incomingSpeakers.values.joinToString(", ")
-            incomingSpeakerText.text = getString(R.string.parentIsTalking, names)
+            val babySpeakers = state.incomingSpeakers.values.filter {
+                it.mode == Protocol.INTERCOM_MODE_CHILD_SPEAK
+            }
+            val parentSpeakers = state.incomingSpeakers.values.filter {
+                it.mode != Protocol.INTERCOM_MODE_CHILD_SPEAK
+            }
+            val lines = ArrayList<String>()
+            if (babySpeakers.isNotEmpty()) {
+                lines.add(
+                    getString(
+                        R.string.parentSpeakingToBaby,
+                        babySpeakers.joinToString(", ") { it.name }
+                    )
+                )
+            }
+            if (parentSpeakers.isNotEmpty()) {
+                lines.add(
+                    getString(
+                        R.string.parentIsTalking,
+                        parentSpeakers.joinToString(", ") { it.name }
+                    )
+                )
+            }
+            incomingSpeakerText.text = lines.joinToString("\n")
             incomingSpeakerBanner.visibility = View.VISIBLE
         }
     }
@@ -686,5 +1022,8 @@ class ListenActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "ListenActivity"
         private const val REQ_MIC_FOR_INTERCOM = 2001
+        private const val TALK_TO_BABY_AUTO_LOCK_MS = 10_000L
+        private const val TALK_TO_BABY_REARM_LOCK_MS = 8_000L
+        private const val ZOOM_HINT_DURATION_MS = 4_500L
     }
 }
