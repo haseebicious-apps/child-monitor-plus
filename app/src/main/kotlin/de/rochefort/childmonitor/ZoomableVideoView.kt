@@ -1,7 +1,8 @@
 /*
- * This file is part of Child Monitor Plus (v2.4).
- * Pinch-to-zoom, drag-to-pan, and double-tap zoomable ImageView that preserves the full
- * uncropped aspect ratio of wide landscape or portrait camera frames across live updates.
+ * This file is part of Child Monitor Plus (v2.5).
+ * GPU-accelerated TextureView for hardware H.264 playback with exact uncropped native
+ * aspect ratio (portrait, wide landscape tablets, 4K), front-camera mirroring,
+ * pinch-to-zoom (1x-5x), drag-to-pan, and double-tap reset.
  *
  * Child Monitor Plus is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,28 +21,35 @@ package de.rochefort.childmonitor
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import androidx.appcompat.widget.AppCompatImageView
+import android.view.Surface
+import android.view.TextureView
 import kotlin.math.min
 
-class ZoomableImageView @JvmOverloads constructor(
+class ZoomableVideoView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0
-) : AppCompatImageView(context, attrs, defStyleAttr) {
+) : TextureView(context, attrs, defStyleAttr), TextureView.SurfaceTextureListener {
 
-    private val drawMatrix = Matrix()
+    var onSurfaceChanged: ((Surface?) -> Unit)? = null
+
+    private var activeSurface: Surface? = null
+    private val transformMatrix = Matrix()
+
+    private var videoW = 0
+    private var videoH = 0
+    private var videoRotation = 0
+    private var videoIsFront = false
+
     private var userScale = 1f
     private var panX = 0f
     private var panY = 0f
-
-    private var lastBitmapW = 0
-    private var lastBitmapH = 0
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var isDragging = false
@@ -87,20 +95,23 @@ class ZoomableImageView @JvmOverloads constructor(
     )
 
     init {
-        scaleType = ScaleType.MATRIX
+        surfaceTextureListener = this
+        isOpaque = false
     }
 
-    fun setVideoBitmap(bitmap: Bitmap) {
-        val dimsChanged = (bitmap.width != lastBitmapW || bitmap.height != lastBitmapH)
-        lastBitmapW = bitmap.width
-        lastBitmapH = bitmap.height
-        setImageBitmap(bitmap)
-        if (dimsChanged) {
-            userScale = 1f
-            panX = 0f
-            panY = 0f
+    fun currentSurface(): Surface? = activeSurface
+
+    fun setVideoGeometry(width: Int, height: Int, rotationDegrees: Int, isFront: Boolean) {
+        if (width <= 0 || height <= 0) return
+        val aspectOrOrientChanged =
+            videoW != width || videoH != height || videoRotation != rotationDegrees || videoIsFront != isFront
+        videoW = width
+        videoH = height
+        videoRotation = ((rotationDegrees % 360) + 360) % 360
+        videoIsFront = isFront
+        if (aspectOrOrientChanged) {
+            applyTransform()
         }
-        applyTransform()
     }
 
     fun resetZoom() {
@@ -110,6 +121,28 @@ class ZoomableImageView @JvmOverloads constructor(
         applyTransform()
     }
 
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        releaseSurface()
+        val s = Surface(surface)
+        activeSurface = s
+        applyTransform()
+        onSurfaceChanged?.invoke(s)
+    }
+
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        applyTransform()
+    }
+
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        onSurfaceChanged?.invoke(null)
+        releaseSurface()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        // Rendered directly by hardware MediaCodec
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         applyTransform()
@@ -117,7 +150,7 @@ class ZoomableImageView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (drawable == null) return false
+        if (videoW <= 0 || videoH <= 0) return false
         parent?.requestDisallowInterceptTouchEvent(userScale > 1.01f || event.pointerCount > 1)
         scaleDetector.onTouchEvent(event)
         gestureDetector.onTouchEvent(event)
@@ -131,10 +164,8 @@ class ZoomableImageView @JvmOverloads constructor(
 
             MotionEvent.ACTION_MOVE -> {
                 if (isDragging && !scaleDetector.isInProgress && userScale > 1.01f) {
-                    val dx = event.x - lastTouchX
-                    val dy = event.y - lastTouchY
-                    panX += dx
-                    panY += dy
+                    panX += event.x - lastTouchX
+                    panY += event.y - lastTouchY
                     applyTransform()
                 }
                 lastTouchX = event.x
@@ -150,32 +181,49 @@ class ZoomableImageView @JvmOverloads constructor(
     }
 
     private fun applyTransform() {
-        val d = drawable ?: return
         val vw = width.toFloat()
         val vh = height.toFloat()
-        val dw = d.intrinsicWidth.toFloat()
-        val dh = d.intrinsicHeight.toFloat()
-        if (vw <= 0f || vh <= 0f || dw <= 0f || dh <= 0f) return
+        if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
 
-        // Base fit-center scale shows the FULL uncropped image (wide landscape OR portrait)
-        val baseScale = min(vw / dw, vh / dh)
-        val totalScale = baseScale * userScale
-        val scaledW = dw * totalScale
-        val scaledH = dh * totalScale
+        val rotated90 = (videoRotation == 90 || videoRotation == 270)
+        val effW = if (rotated90) videoH.toFloat() else videoW.toFloat()
+        val effH = if (rotated90) videoW.toFloat() else videoH.toFloat()
 
-        // Clamp pan so image edges stay cleanly inside view bounds
-        val maxPanX = ((scaledW - vw) * 0.5f).coerceAtLeast(0f)
-        val maxPanY = ((scaledH - vh) * 0.5f).coerceAtLeast(0f)
+        val fitScale = min(vw / effW, vh / effH)
+        val fitW = effW * fitScale
+        val fitH = effH * fitScale
+
+        val cx = vw * 0.5f
+        val cy = vh * 0.5f
+
+        val maxPanX = ((fitW * userScale - vw) * 0.5f).coerceAtLeast(0f)
+        val maxPanY = ((fitH * userScale - vh) * 0.5f).coerceAtLeast(0f)
         panX = panX.coerceIn(-maxPanX, maxPanX)
         panY = panY.coerceIn(-maxPanY, maxPanY)
 
-        val tx = (vw - scaledW) * 0.5f + panX
-        val ty = (vh - scaledH) * 0.5f + panY
+        // Undo TextureView's default full-stretch -> scale to true aspect * userScale -> rotate -> mirror -> pan
+        val sx = (videoW.toFloat() * fitScale * userScale) / vw
+        val sy = (videoH.toFloat() * fitScale * userScale) / vh
 
-        drawMatrix.reset()
-        drawMatrix.postScale(totalScale, totalScale)
-        drawMatrix.postTranslate(tx, ty)
-        imageMatrix = drawMatrix
+        transformMatrix.reset()
+        transformMatrix.setScale(sx, sy, cx, cy)
+        if (videoRotation != 0) {
+            transformMatrix.postRotate(videoRotation.toFloat(), cx, cy)
+        }
+        if (videoIsFront) {
+            transformMatrix.postScale(-1f, 1f, cx, cy)
+        }
+        transformMatrix.postTranslate(panX, panY)
+        setTransform(transformMatrix)
+        invalidate()
+    }
+
+    private fun releaseSurface() {
+        try {
+            activeSurface?.release()
+        } catch (_: Exception) {
+        }
+        activeSurface = null
     }
 
     companion object {

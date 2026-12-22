@@ -1,0 +1,4 @@
+- Upgraded remote video engine to hardware H.264 (MediaCodec) for smooth up to 30 fps streaming up to 4K native sensor resolution with GPU pinch-to-zoom and lower battery/CPU use
+- Strictly capped camera frame rate at <= 30 fps (with low-light variable AE ranges) for brighter dark-room shutter intake
+- Sleep-safe Red-by-default child screen light for both 30s temporary and continuous night-light use, with White light locked behind a confirmation toggle and a (?) sleep-science info button
+- Optional parent-side recording in crash-safe 5-minute auto-saved clips (.mp4 video+audio or .m4a audio-only in Child Monitor Plus folder) with battery/storage warning, live free-space readout, and 500 MB low-storage auto-stop

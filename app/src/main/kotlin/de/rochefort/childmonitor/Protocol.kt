@@ -36,14 +36,14 @@ object Protocol {
     const val MDNS_SERVICE_TYPE = "_childmonitor._tcp."
     const val DISCOVERY_MAGIC = "CM_DISC_V2"
 
-    const val MAX_FRAME_BYTES = 2_000_000
+    const val MAX_FRAME_BYTES = 6_000_000
 
     val MAGIC_HEADER: ByteArray = byteArrayOf(
         'C'.code.toByte(),
         'M'.code.toByte(),
         '0'.code.toByte(),
         '2'.code.toByte(),
-        2
+        3
     )
 
     // Child -> Parent frame types
@@ -68,10 +68,19 @@ object Protocol {
     const val FRAME_VIDEO: Byte = 0x30
     const val FRAME_VIDEO_CONTROL: Byte = 0x31
     const val FRAME_VIDEO_STATE: Byte = 0x32
+    const val FRAME_VIDEO_H264: Byte = 0x35
 
     // Remote child screen night-light / brightness control
     const val FRAME_CHILD_LIGHT_CONTROL: Byte = 0x33
     const val FRAME_CHILD_LIGHT_STATE: Byte = 0x34
+
+    const val LIGHT_COLOR_RED = "red"
+    const val LIGHT_COLOR_WHITE = "white"
+
+    // H.264 packet header flags
+    const val H264_FLAG_CONFIG = 0x01
+    const val H264_FLAG_KEYFRAME = 0x02
+    const val H264_FLAG_FRONT = 0x04
 
     // Speak-to-child-room talkback (plays on child speaker + notifies/routes to other parents)
     const val FRAME_CHILD_SPEAK_AUDIO: Byte = 0x40
@@ -122,7 +131,8 @@ object Protocol {
         val cameraActive: Boolean = false,
         val cameraFacing: String = CAMERA_BACK,
         val lightBrightness: Int = 0,
-        val lightTemporary: Boolean = true
+        val lightTemporary: Boolean = true,
+        val lightColor: String = LIGHT_COLOR_RED
     ) {
         fun toJsonBytes(): ByteArray {
             val obj = JSONObject()
@@ -136,12 +146,14 @@ object Protocol {
                 .put("cameraFacing", cameraFacing)
                 .put("lightBrightness", lightBrightness)
                 .put("lightTemporary", lightTemporary)
+                .put("lightColor", lightColor)
             return obj.toString().toByteArray(Charsets.UTF_8)
         }
 
         companion object {
             fun fromJsonBytes(bytes: ByteArray): ServerHello {
                 val obj = JSONObject(String(bytes, Charsets.UTF_8))
+                val color = obj.optString("lightColor", LIGHT_COLOR_RED)
                 return ServerHello(
                     childId = obj.optString("childId", ""),
                     childName = obj.optString("childName", "Child Device"),
@@ -152,7 +164,8 @@ object Protocol {
                     cameraActive = obj.optBoolean("cameraActive", false),
                     cameraFacing = obj.optString("cameraFacing", CAMERA_BACK),
                     lightBrightness = obj.optInt("lightBrightness", 0),
-                    lightTemporary = obj.optBoolean("lightTemporary", true)
+                    lightTemporary = obj.optBoolean("lightTemporary", true),
+                    lightColor = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
                 )
             }
         }
@@ -396,6 +409,78 @@ object Protocol {
         val jpegBytes: ByteArray
     )
 
+    data class H264Packet(
+        val isConfig: Boolean,
+        val isKeyFrame: Boolean,
+        val isFront: Boolean,
+        val rotationDegrees: Int,
+        val width: Int,
+        val height: Int,
+        val presentationTimeUs: Long,
+        val data: ByteArray
+    )
+
+    fun encodeH264Packet(
+        isConfig: Boolean,
+        isKeyFrame: Boolean,
+        isFront: Boolean,
+        rotationDegrees: Int,
+        width: Int,
+        height: Int,
+        presentationTimeUs: Long,
+        data: ByteArray
+    ): ByteArray {
+        var flags = 0
+        if (isConfig) flags = flags or H264_FLAG_CONFIG
+        if (isKeyFrame) flags = flags or H264_FLAG_KEYFRAME
+        if (isFront) flags = flags or H264_FLAG_FRONT
+        val rotCode = ((rotationDegrees % 360 + 360) % 360) / 90
+
+        val out = ByteArray(14 + data.size)
+        out[0] = flags.toByte()
+        out[1] = (rotCode and 0x03).toByte()
+        out[2] = ((width ushr 8) and 0xFF).toByte()
+        out[3] = (width and 0xFF).toByte()
+        out[4] = ((height ushr 8) and 0xFF).toByte()
+        out[5] = (height and 0xFF).toByte()
+        for (i in 0 until 8) {
+            out[6 + i] = ((presentationTimeUs ushr (56 - i * 8)) and 0xFF).toByte()
+        }
+        System.arraycopy(data, 0, out, 14, data.size)
+        return out
+    }
+
+    fun decodeH264Packet(payload: ByteArray): H264Packet? {
+        if (payload.size <= 14) return null
+        val flags = payload[0].toInt() and 0xFF
+        val rotationDegrees = (payload[1].toInt() and 0x03) * 90
+        val width = ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
+        val height = ((payload[4].toInt() and 0xFF) shl 8) or (payload[5].toInt() and 0xFF)
+        var pts = 0L
+        for (i in 0 until 8) {
+            pts = (pts shl 8) or (payload[6 + i].toLong() and 0xFF)
+        }
+        val data = payload.copyOfRange(14, payload.size)
+        return H264Packet(
+            isConfig = (flags and H264_FLAG_CONFIG) != 0,
+            isKeyFrame = (flags and H264_FLAG_KEYFRAME) != 0,
+            isFront = (flags and H264_FLAG_FRONT) != 0,
+            rotationDegrees = rotationDegrees,
+            width = width,
+            height = height,
+            presentationTimeUs = pts,
+            data = data
+        )
+    }
+
+    fun isH264ConfigFrame(payload: ByteArray): Boolean {
+        return payload.isNotEmpty() && ((payload[0].toInt() and H264_FLAG_CONFIG) != 0)
+    }
+
+    fun isH264KeyFrame(payload: ByteArray): Boolean {
+        return payload.isNotEmpty() && ((payload[0].toInt() and H264_FLAG_KEYFRAME) != 0)
+    }
+
     fun encodeVideoFrame(rotationDegrees: Int, isFront: Boolean, jpegBytes: ByteArray): ByteArray {
         val rotCode = ((rotationDegrees % 360 + 360) % 360) / 90
         val out = ByteArray(2 + jpegBytes.size)
@@ -497,45 +582,64 @@ object Protocol {
     data class ChildLightControlMsg(
         val brightness: Int,
         val temporary: Boolean,
-        val durationSec: Int = 30
+        val durationSec: Int = 30,
+        val color: String = LIGHT_COLOR_RED
     )
 
     data class ChildLightStateMsg(
         val brightness: Int,
-        val temporary: Boolean
+        val temporary: Boolean,
+        val color: String = LIGHT_COLOR_RED
     )
 
-    fun encodeChildLightControl(brightness: Int, temporary: Boolean, durationSec: Int = 30): ByteArray {
+    fun encodeChildLightControl(
+        brightness: Int,
+        temporary: Boolean,
+        durationSec: Int = 30,
+        color: String = LIGHT_COLOR_RED
+    ): ByteArray {
+        val safeColor = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
         return JSONObject()
             .put("brightness", brightness.coerceIn(0, 100))
             .put("temporary", temporary)
             .put("durationSec", durationSec.coerceIn(5, 300))
+            .put("color", safeColor)
             .toString()
             .toByteArray(Charsets.UTF_8)
     }
 
     fun decodeChildLightControl(bytes: ByteArray): ChildLightControlMsg {
         val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        val color = obj.optString("color", LIGHT_COLOR_RED)
         return ChildLightControlMsg(
             brightness = obj.optInt("brightness", 0).coerceIn(0, 100),
             temporary = obj.optBoolean("temporary", true),
-            durationSec = obj.optInt("durationSec", 30).coerceIn(5, 300)
+            durationSec = obj.optInt("durationSec", 30).coerceIn(5, 300),
+            color = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
         )
     }
 
-    fun encodeChildLightState(brightness: Int, temporary: Boolean): ByteArray {
+    fun encodeChildLightState(
+        brightness: Int,
+        temporary: Boolean,
+        color: String = LIGHT_COLOR_RED
+    ): ByteArray {
+        val safeColor = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
         return JSONObject()
             .put("brightness", brightness.coerceIn(0, 100))
             .put("temporary", temporary)
+            .put("color", safeColor)
             .toString()
             .toByteArray(Charsets.UTF_8)
     }
 
     fun decodeChildLightState(bytes: ByteArray): ChildLightStateMsg {
         val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        val color = obj.optString("color", LIGHT_COLOR_RED)
         return ChildLightStateMsg(
             brightness = obj.optInt("brightness", 0).coerceIn(0, 100),
-            temporary = obj.optBoolean("temporary", true)
+            temporary = obj.optBoolean("temporary", true),
+            color = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
         )
     }
 

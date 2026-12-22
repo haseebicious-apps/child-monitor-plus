@@ -84,6 +84,7 @@ class MonitorService : Service() {
         val cameraFacing: String = Protocol.CAMERA_BACK,
         val lightBrightness: Int = 0,
         val lightTemporary: Boolean = true,
+        val lightColor: String = Protocol.LIGHT_COLOR_RED,
         val errorMessage: String? = null
     )
 
@@ -101,13 +102,15 @@ class MonitorService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
-    // Remote child screen night-light state
+    // Remote child screen night-light state (Red by default for sleep safety)
     @Volatile
     private var childLightBrightness: Int = 0
     @Volatile
     private var childLightTemporary: Boolean = true
+    @Volatile
+    private var childLightColor: String = Protocol.LIGHT_COLOR_RED
     private val lightAutoOffRunnable = Runnable {
-        applyChildLight(brightness = 0, temporary = true, durationSec = 30)
+        applyChildLight(brightness = 0, temporary = true, durationSec = 30, color = Protocol.LIGHT_COLOR_RED)
     }
 
     // Talk-to-Baby speaker state (plays parent's voice on child speaker & suppresses mic echo)
@@ -160,14 +163,21 @@ class MonitorService : Service() {
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         cameraStreamer = ChildCameraStreamer(
             context = this,
-            onFrame = { rot, isFront, jpeg ->
+            onPacket = { isConfig, isKeyFrame, isFront, rot, width, height, ptsUs, data ->
                 if (videoWatchers.isEmpty()) return@ChildCameraStreamer
-                val frame = Protocol.Frame(
-                    Protocol.FRAME_VIDEO,
-                    Protocol.encodeVideoFrame(rot, isFront, jpeg)
+                val payload = Protocol.encodeH264Packet(
+                    isConfig = isConfig,
+                    isKeyFrame = isKeyFrame,
+                    isFront = isFront,
+                    rotationDegrees = rot,
+                    width = width,
+                    height = height,
+                    presentationTimeUs = ptsUs,
+                    data = data
                 )
+                val frame = Protocol.Frame(Protocol.FRAME_VIDEO_H264, payload)
                 for (watcherId in videoWatchers.keys) {
-                    activeClients[watcherId]?.offerLatestVideo(frame)
+                    activeClients[watcherId]?.enqueueH264Video(frame, isConfig, isKeyFrame)
                 }
             },
             onStateChanged = { camStatus ->
@@ -276,12 +286,13 @@ class MonitorService : Service() {
             cameraFacing = cameraStreamer.currentFacing,
             lightBrightness = childLightBrightness,
             lightTemporary = childLightTemporary,
+            lightColor = childLightColor,
             errorMessage = lastError
         )
     }
 
     fun turnOffChildLight() {
-        applyChildLight(brightness = 0, temporary = true, durationSec = 30)
+        applyChildLight(brightness = 0, temporary = true, durationSec = 30, color = Protocol.LIGHT_COLOR_RED)
     }
 
     /**
@@ -614,7 +625,8 @@ class MonitorService : Service() {
                 cameraActive = cameraStreamer.isActive(),
                 cameraFacing = cameraStreamer.currentFacing,
                 lightBrightness = childLightBrightness,
-                lightTemporary = childLightTemporary
+                lightTemporary = childLightTemporary,
+                lightColor = childLightColor
             )
             Protocol.writeFrame(output, Protocol.FRAME_SERVER_HELLO, hello.toJsonBytes())
 
@@ -847,7 +859,8 @@ class MonitorService : Service() {
     ) {
         private val closed = AtomicBoolean(false)
         private val queue = ArrayBlockingQueue<Protocol.Frame>(AUDIO_QUEUE_CAPACITY)
-        private val latestVideoFrame = AtomicReference<Protocol.Frame?>(null)
+        private val videoQueue = ArrayBlockingQueue<Protocol.Frame>(36)
+        private val videoLock = Any()
         private var writerThread: Thread? = null
 
         fun enqueueAudio(frame: Protocol.Frame) {
@@ -866,11 +879,42 @@ class MonitorService : Service() {
             }
         }
 
-        fun offerLatestVideo(frame: Protocol.Frame) {
+        fun enqueueH264Video(frame: Protocol.Frame, isConfig: Boolean, isKeyFrame: Boolean) {
             if (closed.get()) return
-            val overwritten = latestVideoFrame.getAndSet(frame) != null
-            if (overwritten) {
-                cameraStreamer.reportNetworkHealth(sendDurationMs = 500L, droppedFrame = true)
+            var dropped = false
+            synchronized(videoLock) {
+                if (isConfig) {
+                    while (!videoQueue.offer(frame)) {
+                        if (videoQueue.poll() == null) break
+                    }
+                } else if (isKeyFrame) {
+                    if (videoQueue.size >= 12) {
+                        // Drop stale non-config frames so fresh IDR keyframe renders immediately
+                        val configs = ArrayList<Protocol.Frame>()
+                        var item = videoQueue.poll()
+                        while (item != null) {
+                            if (Protocol.isH264ConfigFrame(item.payload)) {
+                                configs.add(item)
+                            } else {
+                                dropped = true
+                            }
+                            item = videoQueue.poll()
+                        }
+                        for (c in configs) videoQueue.offer(c)
+                    }
+                    if (!videoQueue.offer(frame)) {
+                        videoQueue.poll()
+                        videoQueue.offer(frame)
+                        dropped = true
+                    }
+                } else {
+                    if (!videoQueue.offer(frame)) {
+                        dropped = true
+                    }
+                }
+            }
+            if (dropped) {
+                cameraStreamer.reportNetworkHealth(sendDurationMs = 350L, droppedFrame = true)
             }
             if (queue.isEmpty()) {
                 queue.offer(VIDEO_WAKE_SENTINEL)
@@ -893,15 +937,15 @@ class MonitorService : Service() {
                             if (frame !== VIDEO_WAKE_SENTINEL) {
                                 Protocol.writeFrame(output, frame.type, frame.payload)
                             }
-                            // Only send the latest video frame when no higher-priority audio/control frames wait
-                            if (queue.isEmpty()) {
-                                val vFrame = latestVideoFrame.getAndSet(null)
-                                if (vFrame != null) {
-                                    writeVideoFrameTimed(vFrame)
-                                }
+                            // Drain up to 2 H.264 frames whenever no higher-priority audio/control frames wait
+                            var drained = 0
+                            while (queue.isEmpty() && drained < 2) {
+                                val vFrame = videoQueue.poll() ?: break
+                                writeVideoFrameTimed(vFrame)
+                                drained++
                             }
                         } else {
-                            val vFrame = latestVideoFrame.getAndSet(null)
+                            val vFrame = videoQueue.poll()
                             if (vFrame != null) {
                                 writeVideoFrameTimed(vFrame)
                             } else {
@@ -1002,8 +1046,19 @@ class MonitorService : Service() {
                     )
                     return
                 }
+                val wasAlreadyRunning = cameraStreamer.isActive()
                 videoWatchers[clientId] = true
                 cameraStreamer.startOrUpdate(ctrl.facing, ctrl.quality, ctrl.exposure)
+                if (wasAlreadyRunning) {
+                    cameraStreamer.getLatestConfigPayload()?.let { cfg ->
+                        activeClients[clientId]?.enqueueH264Video(
+                            Protocol.Frame(Protocol.FRAME_VIDEO_H264, cfg),
+                            isConfig = true,
+                            isKeyFrame = false
+                        )
+                    }
+                    cameraStreamer.requestSyncFrame()
+                }
                 broadcastVideoState(cameraStreamer.getCurrentStatus())
                 emitState()
             } else {
@@ -1050,18 +1105,25 @@ class MonitorService : Service() {
     private fun handleChildLightControl(payload: ByteArray) {
         try {
             val msg = Protocol.decodeChildLightControl(payload)
-            applyChildLight(msg.brightness, msg.temporary, msg.durationSec)
+            applyChildLight(msg.brightness, msg.temporary, msg.durationSec, msg.color)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to handle child light control", e)
         }
     }
 
     @SuppressLint("WakelockTimeout")
-    private fun applyChildLight(brightness: Int, temporary: Boolean, durationSec: Int) {
+    private fun applyChildLight(brightness: Int, temporary: Boolean, durationSec: Int, color: String) {
         mainHandler.removeCallbacks(lightAutoOffRunnable)
         val clamped = brightness.coerceIn(0, 100)
         childLightBrightness = clamped
         childLightTemporary = temporary
+        childLightColor = if (clamped == 0) {
+            Protocol.LIGHT_COLOR_RED
+        } else if (color == Protocol.LIGHT_COLOR_WHITE) {
+            Protocol.LIGHT_COLOR_WHITE
+        } else {
+            Protocol.LIGHT_COLOR_RED
+        }
 
         if (clamped > 0) {
             acquireScreenWakeLock(if (temporary) (durationSec * 1000L + 2000L) else 0L)
@@ -1087,7 +1149,7 @@ class MonitorService : Service() {
 
         val stateFrame = Protocol.Frame(
             Protocol.FRAME_CHILD_LIGHT_STATE,
-            Protocol.encodeChildLightState(childLightBrightness, childLightTemporary)
+            Protocol.encodeChildLightState(childLightBrightness, childLightTemporary, childLightColor)
         )
         for (client in activeClients.values) {
             client.enqueueControl(stateFrame)

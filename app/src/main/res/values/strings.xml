@@ -183,11 +183,21 @@
     <string name="qualityHigh">High</string>
     <string name="qualityMax">Max</string>
     <string name="exposureLabel">Exposure (Dark Room)</string>
-    <string name="childLightLabel">Child Screen Light</string>
+    <string name="childLightLabel">Child Screen Light (Red)</string>
     <string name="childLightOff">Off</string>
+    <string name="childLightRedPercent">Red %1$d%%</string>
+    <string name="childLightWhitePercent">White %1$d%%</string>
     <string name="childLightTemporary">Auto-off (30s)</string>
-    <string name="childLightPermanent">Keep On</string>
-    <string name="childLightActiveBanner">Night-light active (%1$d%%) — tap to dim</string>
+    <string name="childLightPermanent">Keep On (Night-Light)</string>
+    <string name="childLightWhiteUnlock">Unlock White Light</string>
+    <string name="childLightWhiteConfirmTitle">Switch to White Light?</string>
+    <string name="childLightWhiteConfirmMessage">White and blue screen light suppresses melatonin and can wake or disrupt a sleeping child.\n\nRed light is used by default because it preserves sleep and night vision. Switch to white light only when you briefly need brighter true-color visibility.</string>
+    <string name="childLightKeepRed">Keep Red</string>
+    <string name="childLightUseWhite">Use White</string>
+    <string name="lightSleepInfoTitle">Why Red Light by Default?</string>
+    <string name="lightSleepInfoMessage">Blue and white light signal daytime to the brain and suppress melatonin (the sleep hormone), making it harder for babies and children to stay asleep or fall back asleep.\n\nPure red light has the longest visible wavelength and minimal effect on melatonin. On OLED phone screens, pure red turns off the green and blue subpixels completely — making it much gentler for both quick 30-second checks and continuous night-light use.</string>
+    <string name="childLightActiveBanner">Red night-light (%1$d%%) — tap to dim</string>
+    <string name="childLightActiveWhiteBanner">White light (%1$d%%) — tap to dim</string>
     <string name="zoomHint">Pinch to zoom • Double-tap to reset</string>
     <string name="talkToBabyUnlock">Talk to Baby Room</string>
     <string name="talkToBabyHold">Hold to Speak to Baby Room</string>
@@ -195,4 +205,18 @@
     <string name="talkToBabyWarning">Audio plays out of the child device\'s speaker. Release to stop.</string>
     <string name="parentSpeakingToBaby">%1$s is speaking to Baby Room…</string>
     <string name="lock">Lock</string>
+
+    <!-- Parent-side 5-minute clip recording -->
+    <string name="recordStart">Record</string>
+    <string name="recordStop">Stop Rec</string>
+    <string name="recordWarningTitle">Start Recording on This Phone?</string>
+    <string name="recordWarningMessage">Recording saves 5-minute clips directly on this parent device (audio-only when camera is off, video + audio when camera is on) into Movies / Music → Child Monitor Plus.\n\n• Higher battery usage and device warmth while recording\n• HD/4K video uses significant storage (approx. 1.5–6 GB/hour)\n• Automatically stops if free storage drops below 500 MB\n\nAvailable space on this device: %1$s</string>
+    <string name="recordStartConfirm">Start Recording</string>
+    <string name="recordingBannerText">REC %1$s • %2$s • %3$s free</string>
+    <string name="recordingModeVideo">Video+Audio</string>
+    <string name="recordingModeAudio">Audio</string>
+    <string name="recordingStoppedLowSpace">Recording stopped: low device storage (&lt; 500 MB free).</string>
+    <string name="recordingSavedToast">Recording saved (%1$d clip(s) in Child Monitor Plus folder)</string>
+    <string name="recordingFailedToast">Could not start recording on this device.</string>
+    <string name="questionMark">\?</string>
 </resources>

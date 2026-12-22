@@ -26,7 +26,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
@@ -69,6 +68,9 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var connectedAddress: TextView
     private lateinit var textStatus: TextView
     private lateinit var alarmBannerCard: View
+    private lateinit var recordingBannerCard: View
+    private lateinit var recordingBannerText: TextView
+    private lateinit var stopRecordingBannerButton: Button
     private lateinit var incomingSpeakerBanner: View
     private lateinit var incomingSpeakerText: TextView
     private lateinit var callBannerCard: View
@@ -96,8 +98,10 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var childLightSeekBar: SeekBar
     private lateinit var childLightModeText: TextView
     private lateinit var childLightPermanentSwitch: MaterialSwitch
+    private lateinit var childLightWhiteSwitch: MaterialSwitch
+    private lateinit var lightSleepInfoButton: Button
     private lateinit var remoteVideoContainer: View
-    private lateinit var remoteVideoView: ZoomableImageView
+    private lateinit var remoteVideoView: ZoomableVideoView
     private lateinit var waitingForVideoText: View
     private lateinit var videoResolutionBadge: TextView
     private lateinit var zoomHintText: View
@@ -107,10 +111,10 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var talkToBabyHoldButton: Button
     private lateinit var talkToBabyLockButton: Button
     private lateinit var muteButton: Button
+    private lateinit var recordButton: Button
     private lateinit var reconnectButton: Button
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private var currentVideoBitmap: Bitmap? = null
     private var lastVideoVisible: Boolean = false
     private var videoSettingsExpanded: Boolean = false
     private var talkToBabyArmed: Boolean = false
@@ -118,6 +122,7 @@ class ListenActivity : AppCompatActivity() {
     private var isTrackingExposure: Boolean = false
     private var isTrackingLight: Boolean = false
     private var suppressControlCallbacks: Boolean = false
+    private var childLightWhiteUnlocked: Boolean = false
     private var lastExposureMin: Int = 0
     private var lastExposureMax: Int = 0
 
@@ -135,7 +140,10 @@ class ListenActivity : AppCompatActivity() {
             listenService = service
             volumeView.volumeHistory = service.volumeHistory
             service.onVolumeUpdate = { volumeView.postInvalidate() }
-            service.onVideoFrame = { bmp -> displayVideoFrame(bmp) }
+            service.onVideoFrameRendered = { w, h, rot, isFront ->
+                onH264FrameRendered(w, h, rot, isFront)
+            }
+            service.attachVideoSurface(remoteVideoView.currentSurface())
             service.onEventMessage = { msg ->
                 Toast.makeText(this@ListenActivity, msg, Toast.LENGTH_SHORT).show()
             }
@@ -157,6 +165,9 @@ class ListenActivity : AppCompatActivity() {
         connectedAddress = findViewById(R.id.connectedAddress)
         textStatus = findViewById(R.id.textStatus)
         alarmBannerCard = findViewById(R.id.alarmBannerCard)
+        recordingBannerCard = findViewById(R.id.recordingBannerCard)
+        recordingBannerText = findViewById(R.id.recordingBannerText)
+        stopRecordingBannerButton = findViewById(R.id.stopRecordingBannerButton)
         incomingSpeakerBanner = findViewById(R.id.incomingSpeakerBanner)
         incomingSpeakerText = findViewById(R.id.incomingSpeakerText)
         callBannerCard = findViewById(R.id.callBannerCard)
@@ -184,6 +195,8 @@ class ListenActivity : AppCompatActivity() {
         childLightSeekBar = findViewById(R.id.childLightSeekBar)
         childLightModeText = findViewById(R.id.childLightModeText)
         childLightPermanentSwitch = findViewById(R.id.childLightPermanentSwitch)
+        childLightWhiteSwitch = findViewById(R.id.childLightWhiteSwitch)
+        lightSleepInfoButton = findViewById(R.id.lightSleepInfoButton)
         remoteVideoContainer = findViewById(R.id.remoteVideoContainer)
         remoteVideoView = findViewById(R.id.remoteVideoView)
         waitingForVideoText = findViewById(R.id.waitingForVideoText)
@@ -195,10 +208,32 @@ class ListenActivity : AppCompatActivity() {
         talkToBabyHoldButton = findViewById(R.id.talkToBabyHoldButton)
         talkToBabyLockButton = findViewById(R.id.talkToBabyLockButton)
         muteButton = findViewById(R.id.muteButton)
+        recordButton = findViewById(R.id.recordButton)
         reconnectButton = findViewById(R.id.reconnectButton)
+
+        remoteVideoView.onSurfaceChanged = { surface ->
+            listenService?.attachVideoSurface(surface)
+        }
 
         findViewById<Button>(R.id.silenceAlarmButton).setOnClickListener {
             listenService?.silenceAlarm()
+        }
+
+        stopRecordingBannerButton.setOnClickListener {
+            listenService?.stopRecording()
+        }
+
+        recordButton.setOnClickListener {
+            val state = listenService?.getCurrentState() ?: return@setOnClickListener
+            if (state.isRecording) {
+                listenService?.stopRecording()
+            } else {
+                showRecordingWarningDialog()
+            }
+        }
+
+        lightSleepInfoButton.setOnClickListener {
+            showLightSleepInfoDialog()
         }
 
         cameraToggleButton.setOnClickListener {
@@ -239,7 +274,12 @@ class ListenActivity : AppCompatActivity() {
         childLightSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (suppressControlCallbacks || !fromUser) return
-                childLightValueText.text = formatLightPercent(progress)
+                val color = if (childLightWhiteUnlocked && progress > 0) {
+                    Protocol.LIGHT_COLOR_WHITE
+                } else {
+                    Protocol.LIGHT_COLOR_RED
+                }
+                childLightValueText.text = formatLightLabel(progress, color)
             }
 
             override fun onStartTrackingTouch(seekBar: SeekBar?) {
@@ -249,8 +289,19 @@ class ListenActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 isTrackingLight = false
                 val percent = seekBar?.progress ?: 0
+                if (percent == 0) {
+                    childLightWhiteUnlocked = false
+                    suppressControlCallbacks = true
+                    childLightWhiteSwitch.isChecked = false
+                    suppressControlCallbacks = false
+                }
                 val temporary = !childLightPermanentSwitch.isChecked
-                listenService?.setChildLight(percent, temporary)
+                val color = if (childLightWhiteUnlocked && percent > 0) {
+                    Protocol.LIGHT_COLOR_WHITE
+                } else {
+                    Protocol.LIGHT_COLOR_RED
+                }
+                listenService?.setChildLight(percent, temporary, color)
             }
         })
 
@@ -261,7 +312,30 @@ class ListenActivity : AppCompatActivity() {
             )
             val percent = childLightSeekBar.progress
             if (percent > 0) {
-                listenService?.setChildLight(percent, temporary = !isChecked)
+                val color = if (childLightWhiteUnlocked) Protocol.LIGHT_COLOR_WHITE else Protocol.LIGHT_COLOR_RED
+                listenService?.setChildLight(percent, temporary = !isChecked, color = color)
+            }
+        }
+
+        childLightWhiteSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            if (isChecked) {
+                // Keep white light locked until parent explicitly confirms sleep warning!
+                suppressControlCallbacks = true
+                childLightWhiteSwitch.isChecked = false
+                suppressControlCallbacks = false
+                showWhiteLightConfirmDialog()
+            } else {
+                childLightWhiteUnlocked = false
+                val percent = childLightSeekBar.progress
+                childLightValueText.text = formatLightLabel(percent, Protocol.LIGHT_COLOR_RED)
+                if (percent > 0) {
+                    listenService?.setChildLight(
+                        percent,
+                        temporary = !childLightPermanentSwitch.isChecked,
+                        color = Protocol.LIGHT_COLOR_RED
+                    )
+                }
             }
         }
 
@@ -342,12 +416,12 @@ class ListenActivity : AppCompatActivity() {
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
         dismissPinDialog()
-        clearVideoBitmap()
+        listenService?.attachVideoSurface(null)
         listenService?.stopPtt()
         listenService?.stopSpeakToChild()
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
-        listenService?.onVideoFrame = null
+        listenService?.onVideoFrameRendered = null
         listenService?.onEventMessage = null
         if (isBound) {
             try {
@@ -504,13 +578,14 @@ class ListenActivity : AppCompatActivity() {
     private fun stopServiceAndFinish() {
         uiHandler.removeCallbacksAndMessages(null)
         dismissPinDialog()
-        clearVideoBitmap()
+        listenService?.attachVideoSurface(null)
+        listenService?.stopRecording()
         listenService?.endCall()
         listenService?.stopPtt()
         listenService?.stopSpeakToChild()
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
-        listenService?.onVideoFrame = null
+        listenService?.onVideoFrameRendered = null
         listenService?.onEventMessage = null
         if (isBound) {
             try {
@@ -583,6 +658,7 @@ class ListenActivity : AppCompatActivity() {
                 renderCameraUi(state)
                 renderVideoControlsPanel(state)
                 renderTalkToBabyUi(state)
+                renderRecordingUi(state)
             }
 
             ListenService.Status.RECONNECTING -> {
@@ -620,7 +696,78 @@ class ListenActivity : AppCompatActivity() {
         videoSettingsPanel.visibility = View.GONE
         talkToBabyUnlockButton.visibility = View.GONE
         talkToBabyArmedCard.visibility = View.GONE
+        recordingBannerCard.visibility = View.GONE
+        recordButton.visibility = View.GONE
         setVideoVisible(false)
+    }
+
+    private fun renderRecordingUi(state: ListenService.ListenState) {
+        if (state.status != ListenService.Status.LISTENING) {
+            recordingBannerCard.visibility = View.GONE
+            recordButton.visibility = View.GONE
+            return
+        }
+        recordButton.visibility = View.VISIBLE
+        if (state.isRecording) {
+            recordButton.setText(R.string.recordStop)
+            recordButton.setTextColor(ContextCompat.getColor(this, R.color.status_error))
+            val mins = state.recordingElapsedSec / 60L
+            val secs = state.recordingElapsedSec % 60L
+            val timer = String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+            val mode = getString(
+                if (state.recordingHasVideo) R.string.recordingModeVideo else R.string.recordingModeAudio
+            )
+            val freeStr = SessionRecorder.formatBytes(state.freeStorageBytes)
+            recordingBannerText.text = getString(R.string.recordingBannerText, timer, mode, freeStr)
+            recordingBannerCard.visibility = View.VISIBLE
+        } else {
+            recordButton.setText(R.string.recordStart)
+            recordButton.setTextColor(ContextCompat.getColor(this, R.color.accent_primary))
+            recordingBannerCard.visibility = View.GONE
+        }
+    }
+
+    private fun showRecordingWarningDialog() {
+        val freeStr = SessionRecorder.formatBytes(SessionRecorder.getFreeStorageBytes())
+        MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.recordWarningTitle)
+            .setMessage(getString(R.string.recordWarningMessage, freeStr))
+            .setPositiveButton(R.string.recordStartConfirm) { _, _ ->
+                listenService?.startRecording()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showWhiteLightConfirmDialog() {
+        MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.childLightWhiteConfirmTitle)
+            .setMessage(R.string.childLightWhiteConfirmMessage)
+            .setPositiveButton(R.string.childLightUseWhite) { _, _ ->
+                childLightWhiteUnlocked = true
+                suppressControlCallbacks = true
+                childLightWhiteSwitch.isChecked = true
+                suppressControlCallbacks = false
+                val percent = childLightSeekBar.progress
+                childLightValueText.text = formatLightLabel(percent, Protocol.LIGHT_COLOR_WHITE)
+                if (percent > 0) {
+                    listenService?.setChildLight(
+                        percent,
+                        temporary = !childLightPermanentSwitch.isChecked,
+                        color = Protocol.LIGHT_COLOR_WHITE
+                    )
+                }
+            }
+            .setNegativeButton(R.string.childLightKeepRed, null)
+            .show()
+    }
+
+    private fun showLightSleepInfoDialog() {
+        MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.lightSleepInfoTitle)
+            .setMessage(R.string.lightSleepInfoMessage)
+            .setPositiveButton(R.string.ok, null)
+            .show()
     }
 
     private fun renderCameraUi(state: ListenService.ListenState) {
@@ -690,12 +837,20 @@ class ListenActivity : AppCompatActivity() {
         if (!isTrackingLight) {
             suppressControlCallbacks = true
             childLightSeekBar.progress = state.childLightBrightness.coerceIn(0, 100)
-            childLightValueText.text = formatLightPercent(state.childLightBrightness)
+            val isWhite = state.childLightBrightness > 0 && state.childLightColor == Protocol.LIGHT_COLOR_WHITE
+            if (state.childLightBrightness == 0) {
+                childLightWhiteUnlocked = false
+            } else if (isWhite) {
+                childLightWhiteUnlocked = true
+            }
+            val displayColor = if (childLightWhiteUnlocked) Protocol.LIGHT_COLOR_WHITE else Protocol.LIGHT_COLOR_RED
+            childLightValueText.text = formatLightLabel(state.childLightBrightness, displayColor)
             val isPermanent = !state.childLightTemporary
             childLightPermanentSwitch.isChecked = isPermanent
             childLightModeText.setText(
                 if (isPermanent) R.string.childLightPermanent else R.string.childLightTemporary
             )
+            childLightWhiteSwitch.isChecked = childLightWhiteUnlocked
             suppressControlCallbacks = false
         }
     }
@@ -760,8 +915,13 @@ class ListenActivity : AppCompatActivity() {
 
     private fun formatExposure(ev: Int): String = if (ev > 0) "+$ev" else "$ev"
 
-    private fun formatLightPercent(percent: Int): String {
-        return if (percent <= 0) getString(R.string.childLightOff) else "$percent%"
+    private fun formatLightLabel(percent: Int, color: String): String {
+        if (percent <= 0) return getString(R.string.childLightOff)
+        return if (color == Protocol.LIGHT_COLOR_WHITE) {
+            getString(R.string.childLightWhitePercent, percent)
+        } else {
+            getString(R.string.childLightRedPercent, percent)
+        }
     }
 
     private fun setVideoVisible(visible: Boolean) {
@@ -773,6 +933,9 @@ class ListenActivity : AppCompatActivity() {
             waitingForVideoText.visibility = View.VISIBLE
             hasShownZoomHintThisSession = false
             zoomHintText.visibility = View.GONE
+            remoteVideoView.currentSurface()?.let { surface ->
+                listenService?.attachVideoSurface(surface)
+            }
             lp.height = (64 * resources.displayMetrics.density).toInt()
             lp.weight = 0f
         } else {
@@ -780,39 +943,22 @@ class ListenActivity : AppCompatActivity() {
             remoteVideoContainer.visibility = View.GONE
             zoomHintText.visibility = View.GONE
             remoteVideoView.resetZoom()
-            clearVideoBitmap()
             lp.height = 0
             lp.weight = 1f
         }
         volumeView.layoutParams = lp
     }
 
-    private fun displayVideoFrame(bitmap: Bitmap) {
-        if (!lastVideoVisible || isFinishing || isDestroyed) {
-            bitmap.recycle()
-            return
-        }
+    private fun onH264FrameRendered(width: Int, height: Int, rotationDegrees: Int, isFront: Boolean) {
+        if (!lastVideoVisible || isFinishing || isDestroyed) return
         waitingForVideoText.visibility = View.GONE
+        remoteVideoView.setVideoGeometry(width, height, rotationDegrees, isFront)
         if (!hasShownZoomHintThisSession) {
             hasShownZoomHintThisSession = true
             zoomHintText.visibility = View.VISIBLE
             uiHandler.removeCallbacks(hideZoomHintRunnable)
             uiHandler.postDelayed(hideZoomHintRunnable, ZOOM_HINT_DURATION_MS)
         }
-        val prev = currentVideoBitmap
-        currentVideoBitmap = bitmap
-        remoteVideoView.setVideoBitmap(bitmap)
-        if (prev != null && prev !== bitmap && !prev.isRecycled) {
-            prev.recycle()
-        }
-    }
-
-    private fun clearVideoBitmap() {
-        remoteVideoView.setImageDrawable(null)
-        currentVideoBitmap?.let {
-            if (!it.isRecycled) it.recycle()
-        }
-        currentVideoBitmap = null
     }
 
     private fun renderIncomingSpeakers(state: ListenService.ListenState) {

@@ -30,9 +30,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -56,6 +53,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import android.view.Surface
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -129,7 +127,13 @@ class ListenService : Service() {
         val exposureCurrent: Int = 0,
         val childLightBrightness: Int = 0,
         val childLightTemporary: Boolean = true,
-        val isSpeakingToChild: Boolean = false
+        val childLightColor: String = Protocol.LIGHT_COLOR_RED,
+        val isSpeakingToChild: Boolean = false,
+        val isRecording: Boolean = false,
+        val recordingHasVideo: Boolean = false,
+        val recordingElapsedSec: Long = 0L,
+        val recordingClipsSaved: Int = 0,
+        val freeStorageBytes: Long = 0L
     )
 
     private val binder: IBinder = ListenBinder()
@@ -169,7 +173,7 @@ class ListenService : Service() {
     private var alarmSilencedForOutage = false
     private var alarmThread: Thread? = null
 
-    // Remote camera video preference for this session
+    // Remote camera video preference & hardware H.264 decoder + parent recorder
     private val wantVideo = AtomicBoolean(false)
     @Volatile
     private var desiredCameraFacing: String = Protocol.CAMERA_BACK
@@ -179,6 +183,17 @@ class ListenService : Service() {
     private var desiredExposure: Int? = null
     @Volatile
     private var lastAudioReceivedMs: Long = 0L
+    @Volatile
+    private var currentSampleRate: Int = AudioCodecDefines.FREQUENCY
+    @Volatile
+    private var latestH264Config: Protocol.H264Packet? = null
+
+    private val h264Decoder = H264VideoDecoder { width, height, rot, isFront ->
+        mainHandler.post {
+            onVideoFrameRendered?.invoke(width, height, rot, isFront)
+        }
+    }
+    private lateinit var sessionRecorder: SessionRecorder
 
     @Volatile
     private var currentState = ListenState(
@@ -205,7 +220,7 @@ class ListenService : Service() {
 
     var onVolumeUpdate: (() -> Unit)? = null
     var onEventMessage: ((String) -> Unit)? = null
-    var onVideoFrame: ((Bitmap) -> Unit)? = null
+    var onVideoFrameRendered: ((width: Int, height: Int, rotationDegrees: Int, isFront: Boolean) -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -213,6 +228,23 @@ class ListenService : Service() {
         desiredVideoQuality = prefs.preferredVideoQuality
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        sessionRecorder = SessionRecorder(
+            context = this,
+            onStatusChanged = { rec ->
+                updateState(
+                    currentState.copy(
+                        isRecording = rec.isRecording,
+                        recordingHasVideo = rec.hasVideo,
+                        recordingElapsedSec = rec.elapsedSec,
+                        recordingClipsSaved = rec.clipsSaved,
+                        freeStorageBytes = rec.freeStorageBytes
+                    )
+                )
+            },
+            onLowStorageStop = {
+                emitEventMessage(getString(R.string.recordingStoppedLowSpace))
+            }
+        )
         createNotificationChannels()
     }
 
@@ -246,6 +278,7 @@ class ListenService : Service() {
     override fun onDestroy() {
         Log.i(TAG, "ListenService stopping")
         stopCurrentSession()
+        h264Decoder.release()
         unregisterNetworkCallback()
         releaseLocks()
         mainHandler.removeCallbacksAndMessages(null)
@@ -281,6 +314,39 @@ class ListenService : Service() {
         stopDisconnectAlarm()
     }
 
+    fun attachVideoSurface(surface: Surface?) {
+        h264Decoder.attachSurface(surface)
+        if (surface != null) {
+            latestH264Config?.let { cfg ->
+                h264Decoder.feedPacket(cfg)
+            }
+        }
+    }
+
+    fun startRecording(): Boolean {
+        val s = currentState
+        if (s.status != Status.LISTENING) return false
+        val started = sessionRecorder.start(
+            childName = s.childName,
+            audioSampleRate = currentSampleRate,
+            videoEnabled = s.videoEnabled && s.cameraAvailable,
+            cachedConfig = latestH264Config
+        )
+        if (!started) {
+            emitEventMessage(getString(R.string.recordingFailedToast))
+        }
+        return started
+    }
+
+    fun stopRecording() {
+        if (!sessionRecorder.isRecording()) return
+        sessionRecorder.stop { clipsSaved ->
+            if (clipsSaved > 0) {
+                emitEventMessage(getString(R.string.recordingSavedToast, clipsSaved))
+            }
+        }
+    }
+
     // --- Remote Camera, Exposure, Quality & Child Night-Light Controls ---
 
     fun toggleRemoteCamera() {
@@ -292,6 +358,11 @@ class ListenService : Service() {
         }
         val nextEnabled = !wantVideo.get()
         wantVideo.set(nextEnabled)
+        if (!nextEnabled) {
+            h264Decoder.reset()
+            latestH264Config = null
+        }
+        sessionRecorder.setVideoActive(nextEnabled && s.cameraAvailable)
         updateState(s.copy(videoEnabled = nextEnabled, videoQuality = desiredVideoQuality))
         enqueueControlOutbound(
             Protocol.Frame(
@@ -352,20 +423,32 @@ class ListenService : Service() {
         }
     }
 
-    fun setChildLight(brightnessPercent: Int, temporary: Boolean) {
+    fun setChildLight(
+        brightnessPercent: Int,
+        temporary: Boolean,
+        color: String = Protocol.LIGHT_COLOR_RED
+    ) {
         val s = currentState
         if (s.status != Status.LISTENING) return
         val clamped = brightnessPercent.coerceIn(0, 100)
+        val effectiveColor = if (clamped == 0) {
+            Protocol.LIGHT_COLOR_RED
+        } else if (color == Protocol.LIGHT_COLOR_WHITE) {
+            Protocol.LIGHT_COLOR_WHITE
+        } else {
+            Protocol.LIGHT_COLOR_RED
+        }
         updateState(
             s.copy(
                 childLightBrightness = clamped,
-                childLightTemporary = temporary
+                childLightTemporary = temporary,
+                childLightColor = effectiveColor
             )
         )
         enqueueControlOutbound(
             Protocol.Frame(
                 Protocol.FRAME_CHILD_LIGHT_CONTROL,
-                Protocol.encodeChildLightControl(clamped, temporary, durationSec = 30)
+                Protocol.encodeChildLightControl(clamped, temporary, durationSec = 30, color = effectiveColor)
             )
         )
     }
@@ -698,7 +781,12 @@ class ListenService : Service() {
     private fun stopCurrentSession() {
         stopDisconnectAlarm()
         stopIntercomMic()
+        if (::sessionRecorder.isInitialized) {
+            sessionRecorder.stop()
+        }
         wantVideo.set(false)
+        h264Decoder.reset()
+        latestH264Config = null
         notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
         sessionGen.incrementAndGet()
         synchronized(reconnectWakeLockObj) {
@@ -929,7 +1017,7 @@ class ListenService : Service() {
             // 1. Verify magic header
             if (!Protocol.readAndVerifyMagicHeader(input)) {
                 return AttemptOutcome.ProtocolMismatch(
-                    "Device on $address:$port needs Child Monitor Plus v2.4+"
+                    "Device on $address:$port needs Child Monitor Plus v2.5+"
                 )
             }
 
@@ -1016,6 +1104,7 @@ class ListenService : Service() {
             //    - babyTrack: plays the child's room continuously
             //    - intercomTrack: mixes in parent-to-parent Walkie-Talkie / Call audio cleanly
             val sampleRate = hello.sampleRate.takeIf { it > 0 } ?: AudioCodecDefines.FREQUENCY
+            currentSampleRate = sampleRate
             babyTrack = createAudioTrack(sampleRate, bufferMultiplier = 3, minBytes = 3200)
             intercomTrack = createAudioTrack(sampleRate, bufferMultiplier = 2, minBytes = 1920)
             babyTrack.play()
@@ -1073,7 +1162,9 @@ class ListenService : Service() {
                     videoQuality = desiredVideoQuality,
                     childLightBrightness = hello.lightBrightness,
                     childLightTemporary = hello.lightTemporary,
-                    isSpeakingToChild = false
+                    childLightColor = hello.lightColor,
+                    isSpeakingToChild = false,
+                    freeStorageBytes = SessionRecorder.getFreeStorageBytes()
                 )
             )
 
@@ -1109,6 +1200,9 @@ class ListenService : Service() {
                                 if (!muted.get()) {
                                     babyTrack.write(babyDecodedBuffer, 0, decoded)
                                 }
+                                if (sessionRecorder.isRecording()) {
+                                    sessionRecorder.onAudioPcm(babyDecodedBuffer, decoded)
+                                }
                                 volumeHistory.onAudioData(babyDecodedBuffer, decoded)
                                 val now = SystemClock.elapsedRealtime()
                                 if (now - lastUiUpdateMs >= 50L) {
@@ -1119,10 +1213,8 @@ class ListenService : Service() {
                         }
                     }
 
-                    Protocol.FRAME_VIDEO -> {
-                        if (wantVideo.get() && onVideoFrame != null) {
-                            handleIncomingVideoFrame(frame.payload)
-                        }
+                    Protocol.FRAME_VIDEO_H264 -> {
+                        handleIncomingH264Packet(frame.payload)
                     }
 
                     Protocol.FRAME_VIDEO_STATE -> {
@@ -1358,35 +1450,18 @@ class ListenService : Service() {
             .build()
     }
 
-    // --- Remote Video Frame Decoding & State ---
+    // --- Remote H.264 Video Decoding & State ---
 
-    private fun handleIncomingVideoFrame(payload: ByteArray) {
-        val cb = onVideoFrame ?: return
-        try {
-            val decoded = Protocol.decodeVideoFrame(payload) ?: return
-            val raw = BitmapFactory.decodeByteArray(decoded.jpegBytes, 0, decoded.jpegBytes.size)
-                ?: return
-            val finalBitmap = if (decoded.rotationDegrees != 0 || decoded.isFront) {
-                val matrix = Matrix()
-                if (decoded.rotationDegrees != 0) {
-                    matrix.postRotate(decoded.rotationDegrees.toFloat())
-                }
-                if (decoded.isFront) {
-                    matrix.postScale(-1f, 1f)
-                }
-                val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
-                if (rotated !== raw) {
-                    raw.recycle()
-                }
-                rotated
-            } else {
-                raw
+    private fun handleIncomingH264Packet(payload: ByteArray) {
+        val pkt = Protocol.decodeH264Packet(payload) ?: return
+        if (pkt.isConfig) {
+            latestH264Config = pkt
+        }
+        if (wantVideo.get()) {
+            h264Decoder.feedPacket(pkt)
+            if (sessionRecorder.isRecording()) {
+                sessionRecorder.onVideoPacket(pkt)
             }
-            mainHandler.post {
-                onVideoFrame?.invoke(finalBitmap) ?: finalBitmap.recycle()
-            }
-        } catch (e: Exception) {
-            Log.d(TAG, "Video frame decode skipped: ${e.message}")
         }
     }
 
@@ -1399,11 +1474,15 @@ class ListenService : Service() {
             }
             if (!vs.available) {
                 wantVideo.set(false)
+                h264Decoder.reset()
+                latestH264Config = null
             }
+            val nowVideoActive = wantVideo.get() && vs.available
+            sessionRecorder.setVideoActive(nowVideoActive)
             updateState(
                 currentState.copy(
                     cameraAvailable = vs.available,
-                    videoEnabled = wantVideo.get() && vs.available,
+                    videoEnabled = nowVideoActive,
                     cameraFacing = vs.facing,
                     videoQuality = desiredVideoQuality,
                     activeVideoResolution = vs.activeResolution,
@@ -1415,6 +1494,8 @@ class ListenService : Service() {
             )
             if (!vs.error.isNullOrBlank()) {
                 wantVideo.set(false)
+                h264Decoder.reset()
+                sessionRecorder.setVideoActive(false)
                 updateState(currentState.copy(videoEnabled = false))
                 emitEventMessage(vs.error)
             }
@@ -1429,7 +1510,8 @@ class ListenService : Service() {
             updateState(
                 currentState.copy(
                     childLightBrightness = ls.brightness,
-                    childLightTemporary = ls.temporary
+                    childLightTemporary = ls.temporary,
+                    childLightColor = ls.color
                 )
             )
         } catch (e: Exception) {

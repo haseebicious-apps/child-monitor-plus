@@ -1,8 +1,8 @@
 /*
- * This file is part of Child Monitor Plus (v2.4).
- * Headless Camera2 MJPEG streamer with native sensor aspect-ratio preservation
- * (no squarish cropping on wide tablet/phone cameras), selectable & auto-adaptive
- * resolution tiers up to Full HD, and live hardware exposure compensation for dark rooms.
+ * This file is part of Child Monitor Plus (v2.5).
+ * Hardware H.264 (MediaCodec Surface-input) Camera2 streamer preserving full native
+ * sensor aspect ratio up to 4K (3840x2160), capped <= 30 fps for low-light shutter
+ * intake, with live exposure compensation and Wi-Fi auto-adaptive quality tiers.
  *
  * Child Monitor Plus is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,9 +23,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.ImageFormat
-import android.graphics.Rect
-import android.graphics.YuvImage
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -33,17 +31,20 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
-import android.media.Image
-import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.util.Size
+import android.view.Surface
 import androidx.core.content.ContextCompat
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -51,7 +52,16 @@ import kotlin.math.abs
 
 class ChildCameraStreamer(
     context: Context,
-    private val onFrame: (rotationDegrees: Int, isFront: Boolean, jpegBytes: ByteArray) -> Unit,
+    private val onPacket: (
+        isConfig: Boolean,
+        isKeyFrame: Boolean,
+        isFront: Boolean,
+        rotationDegrees: Int,
+        width: Int,
+        height: Int,
+        presentationTimeUs: Long,
+        data: ByteArray
+    ) -> Unit,
     private val onStateChanged: (CameraStatus) -> Unit
 ) {
     data class CameraStatus(
@@ -70,8 +80,8 @@ class ChildCameraStreamer(
         val id: String,
         val label: String,
         val size: Size,
-        val jpegQuality: Int,
-        val frameIntervalMs: Long
+        val bitrate: Int,
+        val fps: Int
     )
 
     private val appContext = context.applicationContext
@@ -85,8 +95,9 @@ class ChildCameraStreamer(
     private var cameraHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
-    private var imageReader: ImageReader? = null
-    private var currentSurface: android.view.Surface? = null
+    private var encoder: MediaCodec? = null
+    private var encoderSurface: Surface? = null
+    private var encoderDrainThread: Thread? = null
 
     @Volatile
     var currentFacing: String = Protocol.CAMERA_BACK
@@ -114,36 +125,33 @@ class ChildCameraStreamer(
     @Volatile
     private var exposureCurrent: Int = 0
     @Volatile
-    private var lastFrameEncodedMs: Long = 0L
+    private var activeWidth: Int = 0
+    @Volatile
+    private var activeHeight: Int = 0
+    @Volatile
+    private var latestConfigPayload: ByteArray? = null
 
-    // Auto-adaptive quality metrics
+    // Auto-adaptive Wi-Fi quality metrics
     private var consecutiveSlowCount = 0
-    private var fastStreakStartMs = 0L
-    private var lastAdaptSwitchMs = 0L
+    private var consecutiveFastCount = 0
+    private var lastAdaptMs = 0L
 
     fun isActive(): Boolean = running.get()
 
-    fun getCurrentStatus(error: String? = null): CameraStatus {
-        val tiers = availableTiers
-        val activeSize = tiers.getOrNull(activeTierIndex)?.size
-        val resText = if (activeSize != null) "${activeSize.width}×${activeSize.height}" else ""
-        val options = buildList {
-            add(Protocol.QualityOption(Protocol.QUALITY_AUTO, "Auto (Best)"))
-            for (t in tiers.reversed()) {
-                add(Protocol.QualityOption(t.id, t.label))
+    fun getLatestConfigPayload(): ByteArray? = latestConfigPayload
+
+    fun requestSyncFrame() {
+        synchronized(lock) {
+            val codec = encoder ?: return
+            try {
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                }
+                codec.setParameters(params)
+            } catch (e: Exception) {
+                Log.d(TAG, "requestSyncFrame skipped: ${e.message}")
             }
         }
-        return CameraStatus(
-            active = running.get(),
-            facing = currentFacing,
-            requestedQuality = requestedQuality,
-            activeResolution = resText,
-            availableQualities = options,
-            exposureMin = exposureMin,
-            exposureMax = exposureMax,
-            exposureCurrent = exposureCurrent,
-            error = error
-        )
     }
 
     fun hasCameraHardware(): Boolean {
@@ -154,93 +162,104 @@ class ChildCameraStreamer(
         }
     }
 
-    fun startOrUpdate(requestedFacing: String, quality: String, exposure: Int?) {
-        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            onStateChanged(getCurrentStatus("Camera permission not granted on child device"))
-            return
-        }
+    fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
 
-        val normFacing = if (requestedFacing == Protocol.CAMERA_FRONT) {
+    fun getCurrentStatus(error: String? = null): CameraStatus {
+        val tiers = availableTiers
+        val activeRes = tiers.getOrNull(activeTierIndex)?.let {
+            "${it.size.width}×${it.size.height}"
+        }.orEmpty()
+        val options = buildQualityOptions(tiers)
+        return CameraStatus(
+            active = running.get(),
+            facing = currentFacing,
+            requestedQuality = requestedQuality,
+            activeResolution = activeRes,
+            availableQualities = options,
+            exposureMin = exposureMin,
+            exposureMax = exposureMax,
+            exposureCurrent = exposureCurrent,
+            error = error
+        )
+    }
+
+    fun startOrUpdate(facing: String, quality: String, exposure: Int?) {
+        val normalizedFacing = if (facing == Protocol.CAMERA_FRONT) {
             Protocol.CAMERA_FRONT
         } else {
             Protocol.CAMERA_BACK
         }
-        val normQuality = when (quality) {
-            Protocol.QUALITY_LOW,
-            Protocol.QUALITY_MEDIUM,
-            Protocol.QUALITY_HIGH,
-            Protocol.QUALITY_MAX -> quality
-            else -> Protocol.QUALITY_AUTO
-        }
+        val normalizedQuality = quality.ifBlank { Protocol.QUALITY_AUTO }
 
         synchronized(lock) {
-            val sameCamera = running.get() && currentFacing == normFacing && cameraDevice != null
-            val qualityChanged = requestedQuality != normQuality
-            requestedQuality = normQuality
+            if (!hasCameraPermission()) {
+                onStateChanged(getCurrentStatus("Camera permission not granted on child device"))
+                return
+            }
 
-            // If only exposure changed on an already-running camera, apply live without reopening!
-            if (sameCamera && !qualityChanged) {
-                if (exposure != null) {
+            val alreadyRunningSameCamera = running.get() && normalizedFacing == currentFacing
+            if (alreadyRunningSameCamera) {
+                if (exposure != null && exposureMin < exposureMax) {
                     val clamped = exposure.coerceIn(exposureMin, exposureMax)
                     if (clamped != exposureCurrent) {
                         exposureCurrent = clamped
                         applyLiveCaptureSettingsLocked()
-                        onStateChanged(getCurrentStatus())
                     }
                 }
+                if (normalizedQuality != requestedQuality) {
+                    requestedQuality = normalizedQuality
+                    val desiredIndex = resolveTargetTierIndex(availableTiers, normalizedQuality)
+                    if (desiredIndex != activeTierIndex) {
+                        reopenCameraLocked(normalizedFacing, normalizedQuality, autoTierOverride = null)
+                        return
+                    }
+                }
+                onStateChanged(getCurrentStatus())
                 return
             }
 
             if (exposure != null) {
                 exposureCurrent = exposure
-            } else if (!sameCamera) {
-                // Reset exposure to 0 when switching lenses since front/back sensors have different ranges
+            } else {
                 exposureCurrent = 0
             }
-
-            // Reopen camera with the requested facing & quality tier
-            reopenCameraLocked(normFacing, normQuality, autoTierOverride = null)
+            reopenCameraLocked(normalizedFacing, normalizedQuality, autoTierOverride = null)
         }
     }
 
-    /**
-     * Called by MonitorService after sending video frames so Auto mode adapts smoothly
-     * to Wi-Fi link speed (aiming for maximum crispness when Wi-Fi is fast).
-     */
     fun reportNetworkHealth(sendDurationMs: Long, droppedFrame: Boolean) {
         if (!running.get() || requestedQuality != Protocol.QUALITY_AUTO) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAdaptMs < ADAPT_COOLDOWN_MS) return
+
         val tiers = availableTiers
         if (tiers.size <= 1) return
 
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastAdaptSwitchMs < ADAPT_COOLDOWN_MS) return
-
-        val slow = droppedFrame || sendDurationMs > SLOW_SEND_MS
-        if (slow) {
-            fastStreakStartMs = 0L
+        if (droppedFrame || sendDurationMs > SLOW_FRAME_MS) {
             consecutiveSlowCount++
+            consecutiveFastCount = 0
             if (consecutiveSlowCount >= 4 && activeTierIndex > 0) {
                 consecutiveSlowCount = 0
-                lastAdaptSwitchMs = now
+                lastAdaptMs = now
                 val lowerIdx = activeTierIndex - 1
-                Log.i(TAG, "Auto-quality stepping down to ${tiers[lowerIdx].label} (sendMs=$sendDurationMs)")
+                Log.i(TAG, "Auto quality stepping down -> ${tiers[lowerIdx].label}")
                 synchronized(lock) {
                     if (running.get() && requestedQuality == Protocol.QUALITY_AUTO) {
                         reopenCameraLocked(currentFacing, Protocol.QUALITY_AUTO, autoTierOverride = lowerIdx)
                     }
                 }
             }
-        } else if (sendDurationMs < FAST_SEND_MS) {
+        } else if (sendDurationMs < FAST_FRAME_MS) {
+            consecutiveFastCount++
             consecutiveSlowCount = 0
-            if (fastStreakStartMs == 0L) {
-                fastStreakStartMs = now
-            } else if (now - fastStreakStartMs >= STEP_UP_STABLE_MS && activeTierIndex < tiers.lastIndex) {
-                fastStreakStartMs = now
-                lastAdaptSwitchMs = now
+            if (consecutiveFastCount >= 45 && activeTierIndex < tiers.lastIndex) {
+                consecutiveFastCount = 0
+                lastAdaptMs = now
                 val higherIdx = activeTierIndex + 1
-                Log.i(TAG, "Auto-quality stepping up to ${tiers[higherIdx].label}")
+                Log.i(TAG, "Auto quality stepping up -> ${tiers[higherIdx].label}")
                 synchronized(lock) {
                     if (running.get() && requestedQuality == Protocol.QUALITY_AUTO) {
                         reopenCameraLocked(currentFacing, Protocol.QUALITY_AUTO, autoTierOverride = higherIdx)
@@ -251,152 +270,242 @@ class ChildCameraStreamer(
     }
 
     fun stop() {
-        val wasRunning = running.getAndSet(false)
         synchronized(lock) {
             generation.incrementAndGet()
-            closeCameraLocked()
+            running.set(false)
+            latestConfigPayload = null
+            closeResourcesLocked()
         }
-        if (wasRunning) {
-            onStateChanged(getCurrentStatus())
-        }
+        onStateChanged(getCurrentStatus())
     }
 
-    private fun reopenCameraLocked(normFacing: String, normQuality: String, autoTierOverride: Int?) {
-        closeCameraLocked()
+    @SuppressLint("MissingPermission")
+    private fun reopenCameraLocked(facing: String, quality: String, autoTierOverride: Int?) {
         val gen = generation.incrementAndGet()
-        running.set(true)
-        currentFacing = normFacing
-        requestedQuality = normQuality
+        closeResourcesLocked()
+        latestConfigPayload = null
+
+        val selection = selectCameraAndTiers(facing)
+        if (selection == null) {
+            running.set(false)
+            onStateChanged(getCurrentStatus("No camera available on child device"))
+            return
+        }
+
+        currentFacing = selection.resolvedFacing
+        isFrontCamera = selection.resolvedFacing == Protocol.CAMERA_FRONT
+        sensorOrientation = selection.sensorOrientation
+        lowLightFpsRange = selection.lowLightFpsRange
+        exposureMin = selection.exposureMin
+        exposureMax = selection.exposureMax
+        exposureCurrent = exposureCurrent.coerceIn(exposureMin, exposureMax)
+        availableTiers = selection.tiers
+        requestedQuality = quality
+
+        activeTierIndex = when {
+            autoTierOverride != null -> autoTierOverride.coerceIn(0, selection.tiers.lastIndex)
+            quality == Protocol.QUALITY_AUTO -> selection.tiers.lastIndex // Start at highest available (up to 4K!)
+            else -> resolveTargetTierIndex(selection.tiers, quality)
+        }
         consecutiveSlowCount = 0
-        fastStreakStartMs = 0L
+        consecutiveFastCount = 0
+        lastAdaptMs = SystemClock.elapsedRealtime()
+
+        val chosenTier = selection.tiers[activeTierIndex]
+        activeWidth = chosenTier.size.width
+        activeHeight = chosenTier.size.height
 
         val thread = HandlerThread("ChildCameraThread").apply { start() }
         val handler = Handler(thread.looper)
         cameraThread = thread
         cameraHandler = handler
 
-        handler.post {
-            openCameraOnThread(gen, normFacing, normQuality, autoTierOverride, handler)
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun openCameraOnThread(
-        gen: Int,
-        requestedFacing: String,
-        qualityMode: String,
-        autoTierOverride: Int?,
-        handler: Handler
-    ) {
-        if (generation.get() != gen || !running.get()) return
-        try {
-            val selection = selectCameraAndTiers(requestedFacing)
-            if (selection == null) {
-                failAndStop(gen, "No camera available on child device")
+        val startedEncoder = startH264EncoderLocked(gen, chosenTier)
+        if (!startedEncoder) {
+            // Fallback to lower tier if hardware encoder rejected 4K/max tier
+            if (activeTierIndex > 0) {
+                val fallbackIdx = activeTierIndex - 1
+                Log.w(TAG, "Hardware H.264 encoder rejected ${chosenTier.label}; retrying ${selection.tiers[fallbackIdx].label}")
+                reopenCameraLocked(facing, quality, autoTierOverride = fallbackIdx)
                 return
             }
+            closeResourcesLocked()
+            running.set(false)
+            onStateChanged(getCurrentStatus("Hardware H.264 encoder unavailable"))
+            return
+        }
 
-            currentFacing = selection.actualFacing
-            sensorOrientation = selection.sensorOrientation
-            isFrontCamera = (selection.actualFacing == Protocol.CAMERA_FRONT)
-            exposureMin = selection.exposureMin
-            exposureMax = selection.exposureMax
-            exposureCurrent = exposureCurrent.coerceIn(exposureMin, exposureMax)
-            lowLightFpsRange = selection.lowLightFpsRange
-            availableTiers = selection.tiers
+        running.set(true)
+        onStateChanged(getCurrentStatus())
 
-            val tierIdx = when {
-                autoTierOverride != null -> autoTierOverride.coerceIn(0, selection.tiers.lastIndex)
-                qualityMode == Protocol.QUALITY_AUTO -> selection.tiers.lastIndex // Start at max available quality!
-                else -> {
-                    val exact = selection.tiers.indexOfFirst { it.id == qualityMode }
-                    if (exact >= 0) exact else selection.tiers.lastIndex
-                }
-            }
-            activeTierIndex = tierIdx
-            val chosenTier = selection.tiers[tierIdx]
-            val size = chosenTier.size
+        Log.i(
+            TAG,
+            "Opening H.264 camera id=${selection.cameraId} facing=$currentFacing " +
+                "tier=${chosenTier.label} bitrate=${chosenTier.bitrate} fps=${chosenTier.fps} " +
+                "aeFps=$lowLightFpsRange rot=$sensorOrientation ev=$exposureCurrent ($exposureMin..$exposureMax)"
+        )
 
-            val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
-            reader.setOnImageAvailableListener({ r ->
-                val img = try {
-                    r.acquireLatestImage()
-                } catch (_: Exception) {
-                    null
-                } ?: return@setOnImageAvailableListener
-
-                try {
-                    if (generation.get() != gen || !running.get()) return@setOnImageAvailableListener
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastFrameEncodedMs < chosenTier.frameIntervalMs) {
-                        return@setOnImageAvailableListener
-                    }
-                    lastFrameEncodedMs = now
-                    val jpeg = encodeImageToJpeg(img, chosenTier.jpegQuality)
-                    if (jpeg != null && jpeg.size <= MAX_JPEG_BYTES) {
-                        onFrame(sensorOrientation, isFrontCamera, jpeg)
-                    }
-                } catch (e: Exception) {
-                    Log.d(TAG, "Frame encode skipped: ${e.message}")
-                } finally {
-                    try { img.close() } catch (_: Exception) {}
-                }
-            }, handler)
-
-            synchronized(lock) {
-                if (generation.get() != gen || !running.get()) {
-                    reader.close()
-                    return
-                }
-                imageReader = reader
-                currentSurface = reader.surface
-            }
-
-            cameraManager.openCamera(selection.cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    synchronized(lock) {
-                        if (generation.get() != gen || !running.get()) {
-                            camera.close()
-                            return
+        try {
+            cameraManager.openCamera(
+                selection.cameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        synchronized(lock) {
+                            if (generation.get() != gen || !running.get()) {
+                                try { camera.close() } catch (_: Exception) {}
+                                return
+                            }
+                            cameraDevice = camera
+                            createCaptureSessionLocked(gen, camera)
                         }
-                        cameraDevice = camera
                     }
-                    createSession(gen, camera, reader, handler)
-                }
 
-                override fun onDisconnected(camera: CameraDevice) {
-                    Log.w(TAG, "Camera disconnected")
-                    camera.close()
-                    if (generation.get() == gen) {
-                        failAndStop(gen, "Camera disconnected")
+                    override fun onDisconnected(camera: CameraDevice) {
+                        Log.w(TAG, "Camera disconnected")
+                        synchronized(lock) {
+                            try { camera.close() } catch (_: Exception) {}
+                            if (cameraDevice === camera) {
+                                cameraDevice = null
+                                running.set(false)
+                            }
+                        }
+                        onStateChanged(getCurrentStatus("Camera disconnected"))
                     }
-                }
 
-                override fun onError(camera: CameraDevice, error: Int) {
-                    Log.e(TAG, "Camera error: $error")
-                    camera.close()
-                    if (generation.get() == gen) {
-                        failAndStop(gen, "Camera error ($error)")
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        Log.e(TAG, "Camera error code=$error")
+                        synchronized(lock) {
+                            try { camera.close() } catch (_: Exception) {}
+                            if (cameraDevice === camera) {
+                                cameraDevice = null
+                                running.set(false)
+                            }
+                        }
+                        onStateChanged(getCurrentStatus("Camera error ($error)"))
                     }
-                }
-            }, handler)
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Camera permission/FGS error", e)
-            failAndStop(gen, "Camera blocked by Android background policy; keep Remote Camera enabled on child device")
+                },
+                handler
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to open camera", e)
-            failAndStop(gen, e.message ?: "Failed to open camera")
+            closeResourcesLocked()
+            running.set(false)
+            onStateChanged(getCurrentStatus("Failed to open camera: ${e.message}"))
         }
     }
 
-    private fun createSession(
-        gen: Int,
-        camera: CameraDevice,
-        reader: ImageReader,
-        handler: Handler
-    ) {
-        val surface = reader.surface
-        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+    private fun startH264EncoderLocked(gen: Int, tier: QualityTier): Boolean {
+        var codec: MediaCodec? = null
+        var surface: Surface? = null
+        try {
+            val format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                tier.size.width,
+                tier.size.height
+            ).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, tier.bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, tier.fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                )
+            }
+
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            surface = codec.createInputSurface()
+            codec.start()
+
+            encoder = codec
+            encoderSurface = surface
+
+            val activeCodec = codec
+            val w = tier.size.width
+            val h = tier.size.height
+            val drainThread = Thread({
+                drainEncoderLoop(gen, activeCodec, w, h)
+            }, "ChildH264DrainThread").apply {
+                isDaemon = true
+                start()
+            }
+            encoderDrainThread = drainThread
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to configure H.264 encoder for ${tier.size}", e)
+            try { surface?.release() } catch (_: Exception) {}
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            return false
+        }
+    }
+
+    private fun drainEncoderLoop(gen: Int, codec: MediaCodec, width: Int, height: Int) {
+        val info = MediaCodec.BufferInfo()
+        try {
+            while (generation.get() == gen && running.get() && !Thread.currentThread().isInterrupted) {
+                val outIdx = codec.dequeueOutputBuffer(info, 25_000L)
+                if (outIdx >= 0) {
+                    val buf = codec.getOutputBuffer(outIdx)
+                    if (buf != null && info.size > 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+                        val bytes = ByteArray(info.size)
+                        buf.get(bytes)
+
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                        val ptsUs = if (info.presentationTimeUs > 0) {
+                            info.presentationTimeUs
+                        } else {
+                            SystemClock.elapsedRealtimeNanos() / 1000L
+                        }
+
+                        if (isConfig) {
+                            latestConfigPayload = Protocol.encodeH264Packet(
+                                isConfig = true,
+                                isKeyFrame = false,
+                                isFront = isFrontCamera,
+                                rotationDegrees = sensorOrientation,
+                                width = width,
+                                height = height,
+                                presentationTimeUs = 0L,
+                                data = bytes
+                            )
+                        }
+
+                        onPacket(
+                            isConfig,
+                            isKey,
+                            isFrontCamera,
+                            sensorOrientation,
+                            width,
+                            height,
+                            ptsUs,
+                            bytes
+                        )
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    Log.d(TAG, "H.264 encoder output format: ${codec.outputFormat}")
+                }
+            }
+        } catch (e: Exception) {
+            if (generation.get() == gen && running.get()) {
+                Log.w(TAG, "H.264 encoder drain ended: ${e.message}")
+            }
+        }
+    }
+
+    private fun createCaptureSessionLocked(gen: Int, camera: CameraDevice) {
+        val surface = encoderSurface ?: return
+        val handler = cameraHandler ?: return
+
+        val stateCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
                 synchronized(lock) {
                     if (generation.get() != gen || !running.get()) {
@@ -406,271 +515,283 @@ class ChildCameraStreamer(
                     captureSession = session
                     applyLiveCaptureSettingsLocked()
                 }
-                val tier = availableTiers.getOrNull(activeTierIndex)
-                Log.i(TAG, "Camera streaming started (facing=$currentFacing, size=${tier?.size}, rot=$sensorOrientation, ev=$exposureCurrent)")
-                onStateChanged(getCurrentStatus())
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
-                Log.e(TAG, "Camera capture session configuration failed")
-                failAndStop(gen, "Camera session configuration failed")
+                Log.e(TAG, "CameraCaptureSession configuration failed")
+                synchronized(lock) {
+                    running.set(false)
+                }
+                onStateChanged(getCurrentStatus("Failed to configure camera stream"))
             }
         }
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val config = SessionConfiguration(
+                val outputConfig = OutputConfiguration(surface)
+                val executor = Executor { cmd -> handler.post(cmd) }
+                val sessionConfig = SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
-                    listOf(OutputConfiguration(surface)),
-                    Executor { cmd -> handler.post(cmd) },
-                    sessionCallback
+                    listOf(outputConfig),
+                    executor,
+                    stateCallback
                 )
-                camera.createCaptureSession(config)
+                camera.createCaptureSession(sessionConfig)
             } else {
                 @Suppress("DEPRECATION")
-                camera.createCaptureSession(listOf(surface), sessionCallback, handler)
+                camera.createCaptureSession(listOf(surface), stateCallback, handler)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "createCaptureSession failed", e)
-            failAndStop(gen, e.message ?: "Failed to start camera session")
+            Log.e(TAG, "Error creating capture session", e)
+            running.set(false)
+            onStateChanged(getCurrentStatus("Camera session error: ${e.message}"))
         }
     }
 
     private fun applyLiveCaptureSettingsLocked() {
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
-        val surface = currentSurface ?: return
+        val surface = encoderSurface ?: return
         val handler = cameraHandler ?: return
         try {
-            val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                if (exposureMin < exposureMax) {
-                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposureCurrent.coerceIn(exposureMin, exposureMax))
-                }
                 lowLightFpsRange?.let { range ->
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
                 }
+                if (exposureMin < exposureMax) {
+                    set(
+                        CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        exposureCurrent.coerceIn(exposureMin, exposureMax)
+                    )
+                }
             }
-            session.setRepeatingRequest(reqBuilder.build(), null, handler)
+            session.setRepeatingRequest(req.build(), null, handler)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to apply live capture settings: ${e.message}")
+            Log.e(TAG, "Failed to update repeating capture request", e)
         }
     }
 
-    private fun failAndStop(gen: Int, error: String) {
-        synchronized(lock) {
-            if (generation.get() != gen) return
-            running.set(false)
-            closeCameraLocked()
-        }
-        onStateChanged(getCurrentStatus(error))
-    }
-
-    private fun closeCameraLocked() {
+    private fun closeResourcesLocked() {
+        try { captureSession?.stopRepeating() } catch (_: Exception) {}
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
+
         try { cameraDevice?.close() } catch (_: Exception) {}
         cameraDevice = null
-        try { imageReader?.close() } catch (_: Exception) {}
-        imageReader = null
-        currentSurface = null
-        cameraHandler?.removeCallbacksAndMessages(null)
-        cameraHandler = null
+
+        val drain = encoderDrainThread
+        encoderDrainThread = null
+        drain?.interrupt()
+
+        try { encoder?.signalEndOfInputStream() } catch (_: Exception) {}
+        try { encoder?.stop() } catch (_: Exception) {}
+        try { encoder?.release() } catch (_: Exception) {}
+        encoder = null
+
+        try { encoderSurface?.release() } catch (_: Exception) {}
+        encoderSurface = null
+
         try { cameraThread?.quitSafely() } catch (_: Exception) {}
         cameraThread = null
+        cameraHandler = null
     }
 
     private data class CameraSelection(
         val cameraId: String,
-        val actualFacing: String,
+        val resolvedFacing: String,
         val sensorOrientation: Int,
-        val exposureMin: Int,
-        val exposureMax: Int,
+        val tiers: List<QualityTier>,
         val lowLightFpsRange: Range<Int>?,
-        val tiers: List<QualityTier>
+        val exposureMin: Int,
+        val exposureMax: Int
     )
 
-    private fun selectCameraAndTiers(requestedFacing: String): CameraSelection? {
-        val wantLens = if (requestedFacing == Protocol.CAMERA_FRONT) {
+    private fun findAvcVideoCapabilities(): MediaCodecInfo.VideoCapabilities? {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val hardwareFirst = list.codecInfos
+                .filter { it.isEncoder }
+                .sortedBy { info ->
+                    val name = info.name.lowercase()
+                    if (name.startsWith("omx.google.") || name.startsWith("c2.android.")) 1 else 0
+                }
+            for (info in hardwareFirst) {
+                if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
+                    val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    if (caps?.videoCapabilities != null) {
+                        return caps.videoCapabilities
+                    }
+                }
+            }
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not query AVC VideoCapabilities: ${e.message}")
+            null
+        }
+    }
+
+    private fun selectCameraAndTiers(preferredFacing: String): CameraSelection? {
+        val ids = try {
+            cameraManager.cameraIdList
+        } catch (_: Exception) {
+            return null
+        }
+        if (ids.isEmpty()) return null
+
+        val wantedLens = if (preferredFacing == Protocol.CAMERA_FRONT) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
             CameraCharacteristics.LENS_FACING_BACK
         }
 
-        val ids = cameraManager.cameraIdList
-        if (ids.isEmpty()) return null
-
         var chosenId: String? = null
-        var chosenChars: CameraCharacteristics? = null
+        var chosenFacing = preferredFacing
         for (id in ids) {
             val chars = cameraManager.getCameraCharacteristics(id)
-            if (chars.get(CameraCharacteristics.LENS_FACING) == wantLens) {
+            if (chars.get(CameraCharacteristics.LENS_FACING) == wantedLens) {
                 chosenId = id
-                chosenChars = chars
                 break
             }
         }
         if (chosenId == null) {
-            chosenId = ids[0]
-            chosenChars = cameraManager.getCameraCharacteristics(chosenId)
+            chosenId = ids.first()
+            val chars = cameraManager.getCameraCharacteristics(chosenId)
+            chosenFacing = if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) {
+                Protocol.CAMERA_FRONT
+            } else {
+                Protocol.CAMERA_BACK
+            }
         }
 
         val resolvedId = chosenId ?: return null
-        val chars = chosenChars ?: return null
-        val actualLens = chars.get(CameraCharacteristics.LENS_FACING)
-        val actualFacing = if (actualLens == CameraCharacteristics.LENS_FACING_FRONT) {
-            Protocol.CAMERA_FRONT
-        } else {
-            Protocol.CAMERA_BACK
-        }
+        val chars = cameraManager.getCameraCharacteristics(resolvedId)
         val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
-        val aeRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-        val expMin = aeRange?.lower ?: 0
-        val expMax = aeRange?.upper ?: 0
+        val compRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val evMin = compRange?.lower ?: 0
+        val evMax = compRange?.upper ?: 0
 
-        // Choose an FPS range with a low minimum bound so dark rooms allow longer shutter exposures!
+        // Strictly cap AE FPS <= 30 fps for better low-light shutter intake; prefer wide low-light range (e.g. [7, 30] or [10, 30])
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        val lowLightFps = fpsRanges
-            ?.filter { it.lower <= 15 && it.upper <= 30 }
-            ?.minWithOrNull(compareBy<Range<Int>> { it.lower }.thenBy { it.upper })
+        val cappedRanges = fpsRanges?.filter { it.upper <= MAX_FPS }.orEmpty()
+        val lowLightFps = cappedRanges
+            .filter { it.lower <= 15 }
+            .minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
+            ?: cappedRanges.minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
-        val allSizes = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
-        if (allSizes.isEmpty()) return null
+        val rawSizes = (
+            map.getOutputSizes(MediaCodec::class.java)?.toList()
+                ?: map.getOutputSizes(SurfaceTexture::class.java)?.toList()
+            ).orEmpty()
+        if (rawSizes.isEmpty()) return null
+
+        val videoCaps = findAvcVideoCapabilities()
+        val encoderCompatibleSizes = rawSizes.filter { size ->
+            size.width in 320..3840 &&
+                size.height in 180..2160 &&
+                size.width % 2 == 0 &&
+                size.height % 2 == 0 &&
+                (videoCaps == null || videoCaps.isSizeSupported(size.width, size.height))
+        }.ifEmpty {
+            rawSizes.filter { it.width in 320..1920 && it.height in 180..1080 }
+        }.ifEmpty {
+            listOf(rawSizes.minByOrNull { it.width * it.height }!!)
+        }
 
         // Preserve the sensor's native wide/full aspect ratio so wide tablet cameras are NEVER cropped!
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val sensorRatio = if (activeArray != null && activeArray.height() > 0) {
             activeArray.width().toFloat() / activeArray.height().toFloat()
         } else {
-            val largest = allSizes.maxByOrNull { it.width * it.height }!!
+            val largest = encoderCompatibleSizes.maxByOrNull { it.width * it.height }!!
             largest.width.toFloat() / largest.height.toFloat()
         }
 
-        val nativeAspectSizes = allSizes.filter { size ->
+        val usableSizes = encoderCompatibleSizes.filter { size ->
             if (size.height <= 0) return@filter false
             val ratio = size.width.toFloat() / size.height.toFloat()
-            abs(ratio - sensorRatio) <= 0.12f
-        }.ifEmpty { allSizes }
-
-        val usableSizes = nativeAspectSizes
-            .filter { it.width in 320..1920 && it.height in 180..1440 }
+            abs(ratio - sensorRatio) <= 0.15f
+        }.ifEmpty { encoderCompatibleSizes }
             .sortedBy { it.width * it.height }
-            .ifEmpty { listOf(allSizes.minByOrNull { it.width * it.height }!!) }
 
         fun closestToWidth(targetW: Int): Size {
             return usableSizes.minByOrNull { abs(it.width - targetW) }!!
         }
 
         val lowSize = closestToWidth(640)
-        val medSize = closestToWidth(1024)
-        val highSize = closestToWidth(1280)
+        val medSize = closestToWidth(1280)
+        val highSize = closestToWidth(1920)
         val maxSize = usableSizes.last()
 
+        val maxLabelPrefix = when {
+            maxSize.width >= 3000 -> "4K"
+            maxSize.width >= 2200 -> "2K"
+            else -> "Max"
+        }
+        val maxBitrate = when {
+            maxSize.width >= 3000 -> 7_500_000
+            maxSize.width >= 2200 -> 5_000_000
+            else -> 3_500_000
+        }
+
         val rawCandidates = listOf(
-            QualityTier(Protocol.QUALITY_LOW, "Low (${lowSize.width}×${lowSize.height})", lowSize, 62, 110L),
-            QualityTier(Protocol.QUALITY_MEDIUM, "Medium (${medSize.width}×${medSize.height})", medSize, 72, 130L),
-            QualityTier(Protocol.QUALITY_HIGH, "High (${highSize.width}×${highSize.height})", highSize, 78, 150L),
-            QualityTier(Protocol.QUALITY_MAX, "Max (${maxSize.width}×${maxSize.height})", maxSize, 85, 180L)
+            QualityTier(Protocol.QUALITY_LOW, "Low (${lowSize.width}×${lowSize.height})", lowSize, 550_000, 15),
+            QualityTier(Protocol.QUALITY_MEDIUM, "Medium (${medSize.width}×${medSize.height})", medSize, 1_600_000, 24),
+            QualityTier(Protocol.QUALITY_HIGH, "High (${highSize.width}×${highSize.height})", highSize, 3_200_000, MAX_FPS),
+            QualityTier(Protocol.QUALITY_MAX, "$maxLabelPrefix (${maxSize.width}×${maxSize.height})", maxSize, maxBitrate, MAX_FPS)
         )
 
-        // Deduplicate by resolution while keeping highest-named preset for the largest size
         val seenSizes = LinkedHashMap<String, QualityTier>()
         for (tier in rawCandidates) {
             val key = "${tier.size.width}x${tier.size.height}"
             seenSizes[key] = tier
         }
-        val tiers = seenSizes.values.sortedBy { it.size.width * it.size.height }
+        val dedupedTiers = seenSizes.values.sortedBy { it.size.width * it.size.height }
 
         return CameraSelection(
             cameraId = resolvedId,
-            actualFacing = actualFacing,
+            resolvedFacing = chosenFacing,
             sensorOrientation = orientation,
-            exposureMin = expMin,
-            exposureMax = expMax,
+            tiers = dedupedTiers,
             lowLightFpsRange = lowLightFps,
-            tiers = tiers
+            exposureMin = evMin,
+            exposureMax = evMax
         )
     }
 
-    private fun encodeImageToJpeg(image: Image, jpegQuality: Int): ByteArray? {
-        val width = image.width
-        val height = image.height
-        val nv21 = yuv420ToNv21(image)
-        val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-        val rect = Rect(0, 0, width, height)
-
-        val baos = ByteArrayOutputStream(64_000)
-        yuvImage.compressToJpeg(rect, jpegQuality, baos)
-        if (baos.size() <= MAX_JPEG_BYTES) {
-            return baos.toByteArray()
+    private fun resolveTargetTierIndex(tiers: List<QualityTier>, qualityId: String): Int {
+        if (tiers.isEmpty()) return 0
+        if (qualityId == Protocol.QUALITY_AUTO || qualityId == Protocol.QUALITY_MAX) {
+            return tiers.lastIndex
         }
-
-        baos.reset()
-        yuvImage.compressToJpeg(rect, (jpegQuality - 20).coerceAtLeast(40), baos)
-        return if (baos.size() <= MAX_JPEG_BYTES) baos.toByteArray() else null
+        val exact = tiers.indexOfFirst { it.id == qualityId }
+        if (exact >= 0) return exact
+        return when (qualityId) {
+            Protocol.QUALITY_LOW -> 0
+            Protocol.QUALITY_MEDIUM -> (tiers.size / 2).coerceIn(0, tiers.lastIndex)
+            else -> tiers.lastIndex
+        }
     }
 
-    /**
-     * Spec-compliant YUV_420_888 -> NV21 conversion handling arbitrary rowStride and pixelStride.
-     */
-    private fun yuv420ToNv21(image: Image): ByteArray {
-        val width = image.width
-        val height = image.height
-        val ySize = width * height
-        val out = ByteArray(ySize + (ySize / 2))
-
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-
-        val yBuf = yPlane.buffer
-        val yRowStride = yPlane.rowStride
-        val yPixelStride = yPlane.pixelStride
-
-        var dstPos = 0
-        if (yPixelStride == 1 && yRowStride == width) {
-            yBuf.position(0)
-            yBuf.get(out, 0, ySize)
-            dstPos = ySize
-        } else {
-            for (row in 0 until height) {
-                val rowStart = row * yRowStride
-                for (col in 0 until width) {
-                    out[dstPos++] = yBuf.get(rowStart + col * yPixelStride)
-                }
-            }
+    private fun buildQualityOptions(tiers: List<QualityTier>): List<Protocol.QualityOption> {
+        val list = ArrayList<Protocol.QualityOption>(tiers.size + 1)
+        list.add(Protocol.QualityOption(Protocol.QUALITY_AUTO, "Auto (Best)"))
+        for (tier in tiers) {
+            list.add(Protocol.QualityOption(tier.id, tier.label))
         }
-
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
-        val uRowStride = uPlane.rowStride
-        val vRowStride = vPlane.rowStride
-        val uPixelStride = uPlane.pixelStride
-        val vPixelStride = vPlane.pixelStride
-        val chromaHeight = height / 2
-        val chromaWidth = width / 2
-
-        for (row in 0 until chromaHeight) {
-            val uRowStart = row * uRowStride
-            val vRowStart = row * vRowStride
-            for (col in 0 until chromaWidth) {
-                out[dstPos++] = vBuf.get(vRowStart + col * vPixelStride)
-                out[dstPos++] = uBuf.get(uRowStart + col * uPixelStride)
-            }
-        }
-        return out
+        return list
     }
 
     companion object {
         private const val TAG = "ChildCameraStreamer"
-        private const val MAX_JPEG_BYTES = 1_500_000
-        private const val SLOW_SEND_MS = 240L
-        private const val FAST_SEND_MS = 90L
-        private const val ADAPT_COOLDOWN_MS = 6_000L
-        private const val STEP_UP_STABLE_MS = 12_000L
+        private const val MAX_FPS = 30
+        private const val SLOW_FRAME_MS = 180L
+        private const val FAST_FRAME_MS = 40L
+        private const val ADAPT_COOLDOWN_MS = 4_000L
     }
 }

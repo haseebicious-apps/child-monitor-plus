@@ -25,6 +25,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -287,7 +288,7 @@ class MonitorActivity : AppCompatActivity() {
 
         updatePinUi()
         updateCameraUi(state)
-        applyNightLightUi(state.lightBrightness)
+        applyNightLightUi(state.lightBrightness, state.lightColor)
         renderTrustedParents(state.trustedParents)
 
         if (state.addresses.isEmpty()) {
@@ -298,12 +299,21 @@ class MonitorActivity : AppCompatActivity() {
         portText.text = "${getString(R.string.portTitle)}: ${state.port}"
     }
 
-    private fun applyNightLightUi(brightnessPercent: Int) {
+    private fun applyNightLightUi(brightnessPercent: Int, color: String) {
         val lp = window.attributes
         if (brightnessPercent > 0) {
             childLightOverlay.visibility = View.VISIBLE
-            childLightOverlayText.text = getString(R.string.childLightActiveBanner, brightnessPercent)
-            lp.screenBrightness = (brightnessPercent / 100f).coerceIn(0.05f, 1.0f)
+            if (color == Protocol.LIGHT_COLOR_WHITE) {
+                childLightOverlay.setBackgroundColor(Color.parseColor("#FFF3DC"))
+                childLightOverlayText.setTextColor(Color.parseColor("#555555"))
+                childLightOverlayText.text = getString(R.string.childLightActiveWhiteBanner, brightnessPercent)
+            } else {
+                // Pure red (#FF0000): zero green & blue channels -> zero blue subpixels on OLED!
+                childLightOverlay.setBackgroundColor(Color.parseColor("#FF0000"))
+                childLightOverlayText.setTextColor(Color.parseColor("#3A0000"))
+                childLightOverlayText.text = getString(R.string.childLightActiveBanner, brightnessPercent)
+            }
+            lp.screenBrightness = (brightnessPercent / 100f).coerceIn(0.01f, 1.0f)
             window.attributes = lp
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
