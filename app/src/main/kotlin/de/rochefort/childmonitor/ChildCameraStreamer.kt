@@ -547,7 +547,7 @@ class ChildCameraStreamer(
             activeArray.width().toFloat() / activeArray.height().toFloat()
         } else {
             val largest = allSizes.maxByOrNull { it.width * it.height }!!
-            largest.width.toFloat() / largest.height().toFloat()
+            largest.width.toFloat() / largest.height.toFloat()
         }
 
         val nativeAspectSizes = allSizes.filter { size ->
