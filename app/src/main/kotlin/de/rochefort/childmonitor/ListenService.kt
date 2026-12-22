@@ -121,6 +121,8 @@ class ListenService : Service() {
         val cameraFacing: String = Protocol.CAMERA_BACK,
         val videoQuality: String = Protocol.QUALITY_AUTO,
         val activeVideoResolution: String = "",
+        val videoCodec: String = Protocol.VIDEO_CODEC_AVC,
+        val audioCodec: String = Protocol.AUDIO_CODEC_ULAW,
         val availableVideoQualities: List<Protocol.QualityOption> = emptyList(),
         val exposureMin: Int = 0,
         val exposureMax: Int = 0,
@@ -1003,6 +1005,7 @@ class ListenService : Service() {
         var writerThread: Thread? = null
         var babyTrack: AudioTrack? = null
         var intercomTrack: AudioTrack? = null
+        var opusDecoder: OpusAudioDecoder? = null
 
         try {
             socket.tcpNoDelay = true
@@ -1017,7 +1020,7 @@ class ListenService : Service() {
             // 1. Verify magic header
             if (!Protocol.readAndVerifyMagicHeader(input)) {
                 return AttemptOutcome.ProtocolMismatch(
-                    "Device on $address:$port needs Child Monitor Plus v2.5+"
+                    "Device on $address:$port needs Child Monitor Plus v2.6+"
                 )
             }
 
@@ -1046,12 +1049,13 @@ class ListenService : Service() {
                 return AttemptOutcome.PinRequired()
             }
 
-            // 4. Send CLIENT_AUTH
+            // 4. Send CLIENT_AUTH (advertise parent hardware HEVC decode capability)
             val auth = Protocol.ClientAuth(
                 clientId = prefs.deviceId,
                 deviceName = prefs.deviceName,
                 authToken = savedToken,
-                pinProof = pinProof
+                pinProof = pinProof,
+                hevcSupported = CodecUtils.hasHardwareHevcDecoder()
             )
             Protocol.writeFrame(output, Protocol.FRAME_CLIENT_AUTH, auth.toJsonBytes())
 
@@ -1101,12 +1105,18 @@ class ListenService : Service() {
             }
 
             // 6. Set up TWO simultaneous AudioTracks:
-            //    - babyTrack: plays the child's room continuously
-            //    - intercomTrack: mixes in parent-to-parent Walkie-Talkie / Call audio cleanly
-            val sampleRate = hello.sampleRate.takeIf { it > 0 } ?: AudioCodecDefines.FREQUENCY
+            //    - babyTrack: plays the child's room continuously (48 kHz Opus HD or 8 kHz G.711)
+            //    - intercomTrack: mixes in 8 kHz parent-to-parent Walkie-Talkie / Call audio cleanly
+            val isOpusStream = hello.audioCodec == Protocol.AUDIO_CODEC_OPUS
+            val sampleRate = hello.sampleRate.takeIf { it > 0 }
+                ?: if (isOpusStream) OpusConstants.SAMPLE_RATE else AudioCodecDefines.FREQUENCY
             currentSampleRate = sampleRate
-            babyTrack = createAudioTrack(sampleRate, bufferMultiplier = 3, minBytes = 3200)
-            intercomTrack = createAudioTrack(sampleRate, bufferMultiplier = 2, minBytes = 1920)
+            if (isOpusStream) {
+                opusDecoder = OpusAudioDecoder.createOrNull(sampleRate)
+            }
+            val babyMinBytes = if (sampleRate >= 32_000) 15_360 else 3_200
+            babyTrack = createAudioTrack(sampleRate, bufferMultiplier = 3, minBytes = babyMinBytes)
+            intercomTrack = createAudioTrack(AudioCodecDefines.FREQUENCY, bufferMultiplier = 2, minBytes = 1_920)
             babyTrack.play()
             intercomTrack.play()
             activeBabyTrack = babyTrack
@@ -1160,6 +1170,7 @@ class ListenService : Service() {
                     videoEnabled = wantVideo.get(),
                     cameraFacing = desiredCameraFacing,
                     videoQuality = desiredVideoQuality,
+                    audioCodec = hello.audioCodec,
                     childLightBrightness = hello.lightBrightness,
                     childLightTemporary = hello.lightTemporary,
                     childLightColor = hello.lightColor,
@@ -1192,22 +1203,42 @@ class ListenService : Service() {
                         lastAudioReceivedMs = SystemClock.elapsedRealtime()
                         val len = frame.payload.size
                         if (len > 0) {
-                            if (babyDecodedBuffer.size < len) {
-                                babyDecodedBuffer = ShortArray(len)
-                            }
-                            val decoded = AudioCodecDefines.CODEC.decode(babyDecodedBuffer, frame.payload, len, 0)
-                            if (decoded > 0) {
-                                if (!muted.get()) {
-                                    babyTrack.write(babyDecodedBuffer, 0, decoded)
+                            val activeOpus = opusDecoder
+                            if (activeOpus != null) {
+                                activeOpus.decode(frame.payload) { pcm, decoded ->
+                                    if (decoded > 0) {
+                                        if (!muted.get()) {
+                                            babyTrack.write(pcm, 0, decoded)
+                                        }
+                                        if (sessionRecorder.isRecording()) {
+                                            sessionRecorder.onAudioPcm(pcm, decoded)
+                                        }
+                                        volumeHistory.onAudioData(pcm, decoded)
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (now - lastUiUpdateMs >= 50L) {
+                                            lastUiUpdateMs = now
+                                            onVolumeUpdate?.invoke()
+                                        }
+                                    }
                                 }
-                                if (sessionRecorder.isRecording()) {
-                                    sessionRecorder.onAudioPcm(babyDecodedBuffer, decoded)
+                            } else {
+                                if (babyDecodedBuffer.size < len) {
+                                    babyDecodedBuffer = ShortArray(len)
                                 }
-                                volumeHistory.onAudioData(babyDecodedBuffer, decoded)
-                                val now = SystemClock.elapsedRealtime()
-                                if (now - lastUiUpdateMs >= 50L) {
-                                    lastUiUpdateMs = now
-                                    onVolumeUpdate?.invoke()
+                                val decoded = AudioCodecDefines.CODEC.decode(babyDecodedBuffer, frame.payload, len, 0)
+                                if (decoded > 0) {
+                                    if (!muted.get()) {
+                                        babyTrack.write(babyDecodedBuffer, 0, decoded)
+                                    }
+                                    if (sessionRecorder.isRecording()) {
+                                        sessionRecorder.onAudioPcm(babyDecodedBuffer, decoded)
+                                    }
+                                    volumeHistory.onAudioData(babyDecodedBuffer, decoded)
+                                    val now = SystemClock.elapsedRealtime()
+                                    if (now - lastUiUpdateMs >= 50L) {
+                                        lastUiUpdateMs = now
+                                        onVolumeUpdate?.invoke()
+                                    }
                                 }
                             }
                         }
@@ -1307,6 +1338,7 @@ class ListenService : Service() {
             activeOutboundQueue = null
             activeBabyTrack = null
             writerThread?.interrupt()
+            try { opusDecoder?.release() } catch (_: Exception) {}
             try { babyTrack?.stop() } catch (_: Exception) {}
             try { babyTrack?.release() } catch (_: Exception) {}
             try { intercomTrack?.stop() } catch (_: Exception) {}
@@ -1486,6 +1518,7 @@ class ListenService : Service() {
                     cameraFacing = vs.facing,
                     videoQuality = desiredVideoQuality,
                     activeVideoResolution = vs.activeResolution,
+                    videoCodec = vs.videoCodec,
                     availableVideoQualities = vs.availableQualities,
                     exposureMin = vs.exposureMin,
                     exposureMax = vs.exposureMax,

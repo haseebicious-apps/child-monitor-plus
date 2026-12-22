@@ -43,7 +43,7 @@ object Protocol {
         'M'.code.toByte(),
         '0'.code.toByte(),
         '2'.code.toByte(),
-        3
+        4
     )
 
     // Child -> Parent frame types
@@ -77,10 +77,17 @@ object Protocol {
     const val LIGHT_COLOR_RED = "red"
     const val LIGHT_COLOR_WHITE = "white"
 
-    // H.264 packet header flags
+    // Video packet header flags (supports both hardware HEVC/H.265 and H.264/AVC)
     const val H264_FLAG_CONFIG = 0x01
     const val H264_FLAG_KEYFRAME = 0x02
     const val H264_FLAG_FRONT = 0x04
+    const val VIDEO_FLAG_HEVC = 0x08
+
+    const val VIDEO_CODEC_AVC = "avc"
+    const val VIDEO_CODEC_HEVC = "hevc"
+
+    const val AUDIO_CODEC_ULAW = "ulaw"
+    const val AUDIO_CODEC_OPUS = "opus"
 
     // Speak-to-child-room talkback (plays on child speaker + notifies/routes to other parents)
     const val FRAME_CHILD_SPEAK_AUDIO: Byte = 0x40
@@ -127,9 +134,11 @@ object Protocol {
         val pinRequired: Boolean,
         val nonce: String,
         val sampleRate: Int,
+        val audioCodec: String = AUDIO_CODEC_ULAW,
         val cameraAvailable: Boolean = false,
         val cameraActive: Boolean = false,
         val cameraFacing: String = CAMERA_BACK,
+        val hevcSupported: Boolean = false,
         val lightBrightness: Int = 0,
         val lightTemporary: Boolean = true,
         val lightColor: String = LIGHT_COLOR_RED
@@ -141,9 +150,11 @@ object Protocol {
                 .put("pinRequired", pinRequired)
                 .put("nonce", nonce)
                 .put("sampleRate", sampleRate)
+                .put("audioCodec", audioCodec)
                 .put("cameraAvailable", cameraAvailable)
                 .put("cameraActive", cameraActive)
                 .put("cameraFacing", cameraFacing)
+                .put("hevcSupported", hevcSupported)
                 .put("lightBrightness", lightBrightness)
                 .put("lightTemporary", lightTemporary)
                 .put("lightColor", lightColor)
@@ -154,15 +165,18 @@ object Protocol {
             fun fromJsonBytes(bytes: ByteArray): ServerHello {
                 val obj = JSONObject(String(bytes, Charsets.UTF_8))
                 val color = obj.optString("lightColor", LIGHT_COLOR_RED)
+                val aCodec = obj.optString("audioCodec", AUDIO_CODEC_ULAW)
                 return ServerHello(
                     childId = obj.optString("childId", ""),
                     childName = obj.optString("childName", "Child Device"),
                     pinRequired = obj.optBoolean("pinRequired", false),
                     nonce = obj.optString("nonce", ""),
                     sampleRate = obj.optInt("sampleRate", AudioCodecDefines.FREQUENCY),
+                    audioCodec = if (aCodec == AUDIO_CODEC_OPUS) AUDIO_CODEC_OPUS else AUDIO_CODEC_ULAW,
                     cameraAvailable = obj.optBoolean("cameraAvailable", false),
                     cameraActive = obj.optBoolean("cameraActive", false),
                     cameraFacing = obj.optString("cameraFacing", CAMERA_BACK),
+                    hevcSupported = obj.optBoolean("hevcSupported", false),
                     lightBrightness = obj.optInt("lightBrightness", 0),
                     lightTemporary = obj.optBoolean("lightTemporary", true),
                     lightColor = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
@@ -175,12 +189,14 @@ object Protocol {
         val clientId: String,
         val deviceName: String,
         val authToken: String? = null,
-        val pinProof: String? = null
+        val pinProof: String? = null,
+        val hevcSupported: Boolean = false
     ) {
         fun toJsonBytes(): ByteArray {
             val obj = JSONObject()
                 .put("clientId", clientId)
                 .put("deviceName", deviceName)
+                .put("hevcSupported", hevcSupported)
             if (!authToken.isNullOrEmpty()) {
                 obj.put("authToken", authToken)
             }
@@ -197,7 +213,8 @@ object Protocol {
                     clientId = obj.optString("clientId", ""),
                     deviceName = obj.optString("deviceName", "Parent Device").ifBlank { "Parent Device" },
                     authToken = obj.optString("authToken", "").ifBlank { null },
-                    pinProof = obj.optString("pinProof", "").ifBlank { null }
+                    pinProof = obj.optString("pinProof", "").ifBlank { null },
+                    hevcSupported = obj.optBoolean("hevcSupported", false)
                 )
             }
         }
@@ -396,6 +413,7 @@ object Protocol {
         val facing: String = CAMERA_BACK,
         val quality: String = QUALITY_AUTO,
         val activeResolution: String = "",
+        val videoCodec: String = VIDEO_CODEC_AVC,
         val availableQualities: List<QualityOption> = emptyList(),
         val exposureMin: Int = 0,
         val exposureMax: Int = 0,
@@ -413,6 +431,7 @@ object Protocol {
         val isConfig: Boolean,
         val isKeyFrame: Boolean,
         val isFront: Boolean,
+        val isHevc: Boolean = false,
         val rotationDegrees: Int,
         val width: Int,
         val height: Int,
@@ -424,6 +443,7 @@ object Protocol {
         isConfig: Boolean,
         isKeyFrame: Boolean,
         isFront: Boolean,
+        isHevc: Boolean = false,
         rotationDegrees: Int,
         width: Int,
         height: Int,
@@ -434,6 +454,7 @@ object Protocol {
         if (isConfig) flags = flags or H264_FLAG_CONFIG
         if (isKeyFrame) flags = flags or H264_FLAG_KEYFRAME
         if (isFront) flags = flags or H264_FLAG_FRONT
+        if (isHevc) flags = flags or VIDEO_FLAG_HEVC
         val rotCode = ((rotationDegrees % 360 + 360) % 360) / 90
 
         val out = ByteArray(14 + data.size)
@@ -465,6 +486,7 @@ object Protocol {
             isConfig = (flags and H264_FLAG_CONFIG) != 0,
             isKeyFrame = (flags and H264_FLAG_KEYFRAME) != 0,
             isFront = (flags and H264_FLAG_FRONT) != 0,
+            isHevc = (flags and VIDEO_FLAG_HEVC) != 0,
             rotationDegrees = rotationDegrees,
             width = width,
             height = height,
@@ -538,6 +560,7 @@ object Protocol {
             .put("facing", state.facing)
             .put("quality", state.quality)
             .put("activeResolution", state.activeResolution)
+            .put("videoCodec", state.videoCodec)
             .put("availableQualities", qArr)
             .put("exposureMin", state.exposureMin)
             .put("exposureMax", state.exposureMax)
@@ -569,6 +592,11 @@ object Protocol {
             facing = if (facing == CAMERA_FRONT) CAMERA_FRONT else CAMERA_BACK,
             quality = obj.optString("quality", QUALITY_AUTO),
             activeResolution = obj.optString("activeResolution", ""),
+            videoCodec = if (obj.optString("videoCodec", VIDEO_CODEC_AVC) == VIDEO_CODEC_HEVC) {
+                VIDEO_CODEC_HEVC
+            } else {
+                VIDEO_CODEC_AVC
+            },
             availableQualities = qualities,
             exposureMin = obj.optInt("exposureMin", 0),
             exposureMax = obj.optInt("exposureMax", 0),

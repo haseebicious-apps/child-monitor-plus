@@ -143,6 +143,10 @@ class MonitorService : Service() {
     private val audioLock = Any()
     private val audioRunning = AtomicBoolean(false)
     private var audioThread: Thread? = null
+    @Volatile
+    private var useOpusAudio: Boolean = false
+    @Volatile
+    private var hardwareHevcAvailable: Boolean = false
 
     // Simple brute-force rate limiter for 4-digit PIN: key -> (failedCount, lockoutUntilMs)
     private val failedAttempts = ConcurrentHashMap<String, Pair<Int, Long>>()
@@ -161,14 +165,26 @@ class MonitorService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        // Probe built-in AOSP Opus 48 kHz encoder + hardware HEVC encoder once at startup
+        val probeOpus = OpusAudioEncoder.createOrNull()
+        if (probeOpus != null) {
+            useOpusAudio = true
+            probeOpus.release()
+        } else {
+            useOpusAudio = false
+        }
+        hardwareHevcAvailable = CodecUtils.hasHardwareHevcEncoder()
+        Log.i(TAG, "Child capabilities: opus48k=$useOpusAudio, hwHevcEncoder=$hardwareHevcAvailable")
+
         cameraStreamer = ChildCameraStreamer(
             context = this,
-            onPacket = { isConfig, isKeyFrame, isFront, rot, width, height, ptsUs, data ->
+            onPacket = { isConfig, isKeyFrame, isFront, isHevc, rot, width, height, ptsUs, data ->
                 if (videoWatchers.isEmpty()) return@ChildCameraStreamer
                 val payload = Protocol.encodeH264Packet(
                     isConfig = isConfig,
                     isKeyFrame = isKeyFrame,
                     isFront = isFront,
+                    isHevc = isHevc,
                     rotationDegrees = rot,
                     width = width,
                     height = height,
@@ -620,10 +636,12 @@ class MonitorService : Service() {
                 childName = prefs.deviceName,
                 pinRequired = pin != null,
                 nonce = nonce,
-                sampleRate = AudioCodecDefines.FREQUENCY,
+                sampleRate = if (useOpusAudio) OpusConstants.SAMPLE_RATE else AudioCodecDefines.FREQUENCY,
+                audioCodec = if (useOpusAudio) Protocol.AUDIO_CODEC_OPUS else Protocol.AUDIO_CODEC_ULAW,
                 cameraAvailable = isCameraAllowed(),
                 cameraActive = cameraStreamer.isActive(),
                 cameraFacing = cameraStreamer.currentFacing,
+                hevcSupported = hardwareHevcAvailable,
                 lightBrightness = childLightBrightness,
                 lightTemporary = childLightTemporary,
                 lightColor = childLightColor
@@ -696,7 +714,7 @@ class MonitorService : Service() {
 
             // 5. Promote to active streaming session
             socket.soTimeout = CLIENT_READ_TIMEOUT_MS
-            val session = ClientSession(clientId, deviceName, socket, input, output)
+            val session = ClientSession(clientId, deviceName, auth.hevcSupported, socket, input, output)
             val previous = activeClients.put(clientId, session)
             previous?.close(skipCleanupBroadcast = true)
 
@@ -775,19 +793,22 @@ class MonitorService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun runAudioCaptureLoop() {
-        val frequency = AudioCodecDefines.FREQUENCY
+        val opusEncoder = if (useOpusAudio) OpusAudioEncoder.createOrNull() else null
+        val isOpus = opusEncoder != null
+        val frequency = if (isOpus) OpusConstants.SAMPLE_RATE else AudioCodecDefines.FREQUENCY
         val channelConfig = AudioCodecDefines.CHANNEL_CONFIGURATION_IN
         val encoding = AudioCodecDefines.ENCODING
         val minBuf = AudioRecord.getMinBufferSize(frequency, channelConfig, encoding)
         if (minBuf <= 0) {
             Log.e(TAG, "Invalid AudioRecord minBufferSize: $minBuf")
+            opusEncoder?.release()
             audioRunning.set(false)
             return
         }
 
-        // Read in ~40ms chunks (320 samples at 8kHz), keeping native buffer at least 2x minBuf
-        val recordBufBytes = (minBuf * 2).coerceAtLeast(1280)
-        val chunkSamples = 320
+        // Opus: 20 ms chunks (960 samples @ 48 kHz); G.711 fallback: 40 ms chunks (320 samples @ 8 kHz)
+        val chunkSamples = if (isOpus) OpusConstants.FRAME_SAMPLES else 320
+        val recordBufBytes = (minBuf * 2).coerceAtLeast(chunkSamples * 4)
 
         val audioRecord = try {
             AudioRecord(
@@ -799,6 +820,7 @@ class MonitorService : Service() {
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create AudioRecord", e)
+            opusEncoder?.release()
             audioRunning.set(false)
             return
         }
@@ -806,16 +828,20 @@ class MonitorService : Service() {
         if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
             Log.e(TAG, "AudioRecord failed to initialize")
             try { audioRecord.release() } catch (_: Exception) {}
+            opusEncoder?.release()
             audioRunning.set(false)
             return
         }
 
         val pcmBuffer = ShortArray(chunkSamples)
-        val ulawBuffer = ByteArray(chunkSamples)
+        val ulawBuffer = if (isOpus) ByteArray(0) else ByteArray(chunkSamples)
 
         try {
             audioRecord.startRecording()
-            Log.i(TAG, "Audio capture started (${activeClients.size} listener(s))")
+            Log.i(
+                TAG,
+                "Audio capture started (${if (isOpus) "Opus 48kHz" else "G.711 8kHz"}, ${activeClients.size} listener(s))"
+            )
             while (audioRunning.get() && serviceRunning.get() && activeClients.isNotEmpty()) {
                 val read = audioRecord.read(pcmBuffer, 0, chunkSamples)
                 if (read > 0) {
@@ -825,12 +851,21 @@ class MonitorService : Service() {
                     if (isTalkbackMuted) {
                         pcmBuffer.fill(0, 0, read)
                     }
-                    val encoded = AudioCodecDefines.CODEC.encode(pcmBuffer, read, ulawBuffer, 0)
-                    if (encoded > 0) {
-                        val payload = ulawBuffer.copyOf(encoded)
-                        val frame = Protocol.Frame(Protocol.FRAME_AUDIO, payload)
-                        for (client in activeClients.values) {
-                            client.enqueueAudio(frame)
+                    if (opusEncoder != null) {
+                        opusEncoder.encode(pcmBuffer, read) { opusPacket ->
+                            val frame = Protocol.Frame(Protocol.FRAME_AUDIO, opusPacket)
+                            for (client in activeClients.values) {
+                                client.enqueueAudio(frame)
+                            }
+                        }
+                    } else {
+                        val encoded = AudioCodecDefines.CODEC.encode(pcmBuffer, read, ulawBuffer, 0)
+                        if (encoded > 0) {
+                            val payload = ulawBuffer.copyOf(encoded)
+                            val frame = Protocol.Frame(Protocol.FRAME_AUDIO, payload)
+                            for (client in activeClients.values) {
+                                client.enqueueAudio(frame)
+                            }
                         }
                     }
                 } else if (read < 0) {
@@ -841,6 +876,7 @@ class MonitorService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Audio capture loop error", e)
         } finally {
+            try { opusEncoder?.release() } catch (_: Exception) {}
             try { audioRecord.stop() } catch (_: Exception) {}
             try { audioRecord.release() } catch (_: Exception) {}
             audioRunning.set(false)
@@ -853,6 +889,7 @@ class MonitorService : Service() {
     private inner class ClientSession(
         val clientId: String,
         val deviceName: String,
+        val supportsHevc: Boolean,
         private val socket: Socket,
         private val input: DataInputStream,
         private val output: BufferedOutputStream
@@ -1034,6 +1071,11 @@ class MonitorService : Service() {
 
     // --- Remote Camera Control ---
 
+    private fun shouldUseHevcForWatchers(): Boolean {
+        if (!hardwareHevcAvailable || videoWatchers.isEmpty()) return false
+        return videoWatchers.keys.all { activeClients[it]?.supportsHevc == true }
+    }
+
     private fun handleVideoControl(clientId: String, payload: ByteArray) {
         try {
             val ctrl = Protocol.decodeVideoControl(payload)
@@ -1048,7 +1090,8 @@ class MonitorService : Service() {
                 }
                 val wasAlreadyRunning = cameraStreamer.isActive()
                 videoWatchers[clientId] = true
-                cameraStreamer.startOrUpdate(ctrl.facing, ctrl.quality, ctrl.exposure)
+                val preferHevc = shouldUseHevcForWatchers()
+                cameraStreamer.startOrUpdate(ctrl.facing, ctrl.quality, ctrl.exposure, preferHevc)
                 if (wasAlreadyRunning) {
                     cameraStreamer.getLatestConfigPayload()?.let { cfg ->
                         activeClients[clientId]?.enqueueH264Video(
@@ -1084,6 +1127,7 @@ class MonitorService : Service() {
             facing = cam.facing,
             quality = cam.requestedQuality,
             activeResolution = cam.activeResolution,
+            videoCodec = cam.videoCodec,
             availableQualities = cam.availableQualities,
             exposureMin = cam.exposureMin,
             exposureMax = cam.exposureMax,

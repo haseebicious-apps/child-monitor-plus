@@ -1,0 +1,4 @@
+- Auto-negotiated hardware HEVC (H.265) video with automatic H.264 fallback (~40% lower Wi-Fi bandwidth and smaller 5-minute recordings, with cleaner dark-room video)
+- Low-latency realtime hardware video decoding (KEY_LOW_LATENCY on Android 11+) and live HEVC / H.264 badge on video preview
+- Open-source 48 kHz fullband Opus audio on Android 10+ (~24 kbps, less than half the bandwidth of 8 kHz G.711 with much clearer nursery sound, automatic G.711 fallback for Android 8-9)
+- Upgraded 5-minute parent recordings to zero-transcode HEVC/H.264 + 64 kbps 48 kHz AAC

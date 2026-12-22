@@ -56,6 +56,7 @@ class ChildCameraStreamer(
         isConfig: Boolean,
         isKeyFrame: Boolean,
         isFront: Boolean,
+        isHevc: Boolean,
         rotationDegrees: Int,
         width: Int,
         height: Int,
@@ -69,6 +70,7 @@ class ChildCameraStreamer(
         val facing: String,
         val requestedQuality: String,
         val activeResolution: String,
+        val videoCodec: String,
         val availableQualities: List<Protocol.QualityOption>,
         val exposureMin: Int,
         val exposureMax: Int,
@@ -80,7 +82,8 @@ class ChildCameraStreamer(
         val id: String,
         val label: String,
         val size: Size,
-        val bitrate: Int,
+        val avcBitrate: Int,
+        val hevcBitrate: Int,
         val fps: Int
     )
 
@@ -128,6 +131,10 @@ class ChildCameraStreamer(
     private var activeWidth: Int = 0
     @Volatile
     private var activeHeight: Int = 0
+    @Volatile
+    private var usingHevc: Boolean = false
+    @Volatile
+    private var preferHevcRequested: Boolean = false
     @Volatile
     private var latestConfigPayload: ByteArray? = null
 
@@ -178,6 +185,7 @@ class ChildCameraStreamer(
             facing = currentFacing,
             requestedQuality = requestedQuality,
             activeResolution = activeRes,
+            videoCodec = if (usingHevc) Protocol.VIDEO_CODEC_HEVC else Protocol.VIDEO_CODEC_AVC,
             availableQualities = options,
             exposureMin = exposureMin,
             exposureMax = exposureMax,
@@ -186,13 +194,14 @@ class ChildCameraStreamer(
         )
     }
 
-    fun startOrUpdate(facing: String, quality: String, exposure: Int?) {
+    fun startOrUpdate(facing: String, quality: String, exposure: Int?, preferHevc: Boolean = false) {
         val normalizedFacing = if (facing == Protocol.CAMERA_FRONT) {
             Protocol.CAMERA_FRONT
         } else {
             Protocol.CAMERA_BACK
         }
         val normalizedQuality = quality.ifBlank { Protocol.QUALITY_AUTO }
+        val wantHevc = preferHevc && CodecUtils.hasHardwareHevcEncoder()
 
         synchronized(lock) {
             if (!hasCameraPermission()) {
@@ -200,7 +209,10 @@ class ChildCameraStreamer(
                 return
             }
 
-            val alreadyRunningSameCamera = running.get() && normalizedFacing == currentFacing
+            val codecChanged = running.get() && (wantHevc != preferHevcRequested)
+            preferHevcRequested = wantHevc
+
+            val alreadyRunningSameCamera = running.get() && normalizedFacing == currentFacing && !codecChanged
             if (alreadyRunningSameCamera) {
                 if (exposure != null && exposureMin < exposureMax) {
                     val clamped = exposure.coerceIn(exposureMin, exposureMax)
@@ -223,7 +235,7 @@ class ChildCameraStreamer(
 
             if (exposure != null) {
                 exposureCurrent = exposure
-            } else {
+            } else if (normalizedFacing != currentFacing) {
                 exposureCurrent = 0
             }
             reopenCameraLocked(normalizedFacing, normalizedQuality, autoTierOverride = null)
@@ -320,18 +332,18 @@ class ChildCameraStreamer(
         cameraThread = thread
         cameraHandler = handler
 
-        val startedEncoder = startH264EncoderLocked(gen, chosenTier)
+        val startedEncoder = startVideoEncoderLocked(gen, chosenTier, wantHevc = preferHevcRequested)
         if (!startedEncoder) {
             // Fallback to lower tier if hardware encoder rejected 4K/max tier
             if (activeTierIndex > 0) {
                 val fallbackIdx = activeTierIndex - 1
-                Log.w(TAG, "Hardware H.264 encoder rejected ${chosenTier.label}; retrying ${selection.tiers[fallbackIdx].label}")
+                Log.w(TAG, "Hardware encoder rejected ${chosenTier.label}; retrying ${selection.tiers[fallbackIdx].label}")
                 reopenCameraLocked(facing, quality, autoTierOverride = fallbackIdx)
                 return
             }
             closeResourcesLocked()
             running.set(false)
-            onStateChanged(getCurrentStatus("Hardware H.264 encoder unavailable"))
+            onStateChanged(getCurrentStatus("Hardware video encoder unavailable"))
             return
         }
 
@@ -340,9 +352,9 @@ class ChildCameraStreamer(
 
         Log.i(
             TAG,
-            "Opening H.264 camera id=${selection.cameraId} facing=$currentFacing " +
-                "tier=${chosenTier.label} bitrate=${chosenTier.bitrate} fps=${chosenTier.fps} " +
-                "aeFps=$lowLightFpsRange rot=$sensorOrientation ev=$exposureCurrent ($exposureMin..$exposureMax)"
+            "Opening ${if (usingHevc) "HEVC" else "H.264"} camera id=${selection.cameraId} facing=$currentFacing " +
+                "tier=${chosenTier.label} bitrate=${if (usingHevc) chosenTier.hevcBitrate else chosenTier.avcBitrate} " +
+                "fps=${chosenTier.fps} aeFps=$lowLightFpsRange rot=$sensorOrientation ev=$exposureCurrent ($exposureMin..$exposureMax)"
         )
 
         try {
@@ -394,12 +406,54 @@ class ChildCameraStreamer(
         }
     }
 
-    private fun startH264EncoderLocked(gen: Int, tier: QualityTier): Boolean {
+    private fun startVideoEncoderLocked(gen: Int, tier: QualityTier, wantHevc: Boolean): Boolean {
+        // Try hardware HEVC first when negotiated, then fall back seamlessly to hardware H.264
+        if (wantHevc) {
+            val hwHevc = CodecUtils.findHardwareVideoEncoder(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            val hevcSupportsSize = hwHevc?.capabilities?.videoCapabilities?.isSizeSupported(
+                tier.size.width,
+                tier.size.height
+            ) == true
+            if (hwHevc != null && hevcSupportsSize) {
+                if (configureAndStartEncoderLocked(
+                        gen = gen,
+                        tier = tier,
+                        mime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+                        codecName = hwHevc.name,
+                        bitrate = tier.hevcBitrate,
+                        isHevc = true
+                    )
+                ) {
+                    return true
+                }
+                Log.w(TAG, "Hardware HEVC failed for ${tier.size}, falling back to H.264")
+            }
+        }
+
+        val avcMatch = CodecUtils.findBestVideoEncoder(MediaFormat.MIMETYPE_VIDEO_AVC)
+        return configureAndStartEncoderLocked(
+            gen = gen,
+            tier = tier,
+            mime = MediaFormat.MIMETYPE_VIDEO_AVC,
+            codecName = avcMatch?.name,
+            bitrate = tier.avcBitrate,
+            isHevc = false
+        )
+    }
+
+    private fun configureAndStartEncoderLocked(
+        gen: Int,
+        tier: QualityTier,
+        mime: String,
+        codecName: String?,
+        bitrate: Int,
+        isHevc: Boolean
+    ): Boolean {
         var codec: MediaCodec? = null
         var surface: Surface? = null
         try {
             val format = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC,
+                mime,
                 tier.size.width,
                 tier.size.height
             ).apply {
@@ -407,7 +461,7 @@ class ChildCameraStreamer(
                     MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                 )
-                setInteger(MediaFormat.KEY_BIT_RATE, tier.bitrate)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, tier.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(
@@ -416,27 +470,32 @@ class ChildCameraStreamer(
                 )
             }
 
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = if (!codecName.isNullOrBlank()) {
+                MediaCodec.createByCodecName(codecName)
+            } else {
+                MediaCodec.createEncoderByType(mime)
+            }
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             surface = codec.createInputSurface()
             codec.start()
 
             encoder = codec
             encoderSurface = surface
+            usingHevc = isHevc
 
             val activeCodec = codec
             val w = tier.size.width
             val h = tier.size.height
             val drainThread = Thread({
-                drainEncoderLoop(gen, activeCodec, w, h)
-            }, "ChildH264DrainThread").apply {
+                drainEncoderLoop(gen, activeCodec, w, h, isHevc)
+            }, "ChildVideoDrainThread").apply {
                 isDaemon = true
                 start()
             }
             encoderDrainThread = drainThread
             return true
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to configure H.264 encoder for ${tier.size}", e)
+            Log.e(TAG, "Failed to configure $mime encoder for ${tier.size}", e)
             try { surface?.release() } catch (_: Exception) {}
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
@@ -444,7 +503,7 @@ class ChildCameraStreamer(
         }
     }
 
-    private fun drainEncoderLoop(gen: Int, codec: MediaCodec, width: Int, height: Int) {
+    private fun drainEncoderLoop(gen: Int, codec: MediaCodec, width: Int, height: Int, isHevc: Boolean) {
         val info = MediaCodec.BufferInfo()
         try {
             while (generation.get() == gen && running.get() && !Thread.currentThread().isInterrupted) {
@@ -470,6 +529,7 @@ class ChildCameraStreamer(
                                 isConfig = true,
                                 isKeyFrame = false,
                                 isFront = isFrontCamera,
+                                isHevc = isHevc,
                                 rotationDegrees = sensorOrientation,
                                 width = width,
                                 height = height,
@@ -482,6 +542,7 @@ class ChildCameraStreamer(
                             isConfig,
                             isKey,
                             isFrontCamera,
+                            isHevc,
                             sensorOrientation,
                             width,
                             height,
@@ -491,12 +552,12 @@ class ChildCameraStreamer(
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    Log.d(TAG, "H.264 encoder output format: ${codec.outputFormat}")
+                    Log.d(TAG, "${if (isHevc) "HEVC" else "H.264"} encoder output format: ${codec.outputFormat}")
                 }
             }
         } catch (e: Exception) {
             if (generation.get() == gen && running.get()) {
-                Log.w(TAG, "H.264 encoder drain ended: ${e.message}")
+                Log.w(TAG, "Video encoder drain ended: ${e.message}")
             }
         }
     }
@@ -733,17 +794,22 @@ class ChildCameraStreamer(
             maxSize.width >= 2200 -> "2K"
             else -> "Max"
         }
-        val maxBitrate = when {
+        val maxAvcBitrate = when {
             maxSize.width >= 3000 -> 7_500_000
             maxSize.width >= 2200 -> 5_000_000
             else -> 3_500_000
         }
+        val maxHevcBitrate = when {
+            maxSize.width >= 3000 -> 4_800_000
+            maxSize.width >= 2200 -> 3_200_000
+            else -> 2_200_000
+        }
 
         val rawCandidates = listOf(
-            QualityTier(Protocol.QUALITY_LOW, "Low (${lowSize.width}×${lowSize.height})", lowSize, 550_000, 15),
-            QualityTier(Protocol.QUALITY_MEDIUM, "Medium (${medSize.width}×${medSize.height})", medSize, 1_600_000, 24),
-            QualityTier(Protocol.QUALITY_HIGH, "High (${highSize.width}×${highSize.height})", highSize, 3_200_000, MAX_FPS),
-            QualityTier(Protocol.QUALITY_MAX, "$maxLabelPrefix (${maxSize.width}×${maxSize.height})", maxSize, maxBitrate, MAX_FPS)
+            QualityTier(Protocol.QUALITY_LOW, "Low (${lowSize.width}×${lowSize.height})", lowSize, 550_000, 360_000, 15),
+            QualityTier(Protocol.QUALITY_MEDIUM, "Medium (${medSize.width}×${medSize.height})", medSize, 1_600_000, 1_000_000, 24),
+            QualityTier(Protocol.QUALITY_HIGH, "High (${highSize.width}×${highSize.height})", highSize, 3_200_000, 2_000_000, MAX_FPS),
+            QualityTier(Protocol.QUALITY_MAX, "$maxLabelPrefix (${maxSize.width}×${maxSize.height})", maxSize, maxAvcBitrate, maxHevcBitrate, MAX_FPS)
         )
 
         val seenSizes = LinkedHashMap<String, QualityTier>()

@@ -5,7 +5,8 @@
 <li>Reliable local discovery combining active UDP LAN probes with Android NsdManager mDNS, plus one-tap reconnect to your recent child device.</li>
 <li>Multiple parents can listen at the same time, with live indicators showing who else is connected.</li>
 <li>Parent-to-parent walkie-talkie (Hold to Talk) and full-duplex call with echo cancellation, mixed smoothly alongside the baby audio while the child device stays silent.</li>
-<li>Hardware H.264 remote camera viewing up to 4K native sensor resolution (capped at 30 fps for better low-light intake) with GPU pinch-to-zoom, selectable and auto-adaptive video quality, remote front/back flip, dark-room exposure control, and a sleep-safe Red-by-default child screen night-light (with locked White light option).</li>
+<li>Crystal-clear 48 kHz open-source Opus nursery audio at ~24 kbps on Android 10+ (with automatic G.711 fallback on Android 8-9).</li>
+<li>Auto-negotiated hardware HEVC (H.265) and H.264 remote camera viewing up to each lens's native resolution (up to 4K, capped at 30 fps for low-light intake) with low-latency GPU pinch-to-zoom, selectable and auto-adaptive quality, dark-room exposure control, and a sleep-safe Red-by-default child screen night-light.</li>
 <li>Optional parent-side recording in crash-safe 5-minute clips (audio-only or video + audio) with battery/storage warning and live free-space readout.</li>
 <li>Two-step Talk to Baby Room (tap to arm, hold to speak, auto-locks for safety) to soothe your child through the child device's speaker while keeping other listening parents informed.</li>
 <li>Loud repeating disconnect safety alarm with vibration if audio stops arriving unexpectedly.</li>

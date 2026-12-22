@@ -603,7 +603,14 @@ class ListenActivity : AppCompatActivity() {
             connectedTo.text = state.childName
         }
         if (state.address.isNotBlank()) {
-            connectedAddress.text = "${state.address}:${state.port}"
+            val audioBadge = if (state.status == ListenService.Status.LISTENING &&
+                state.audioCodec == Protocol.AUDIO_CODEC_OPUS
+            ) {
+                " • Opus HD"
+            } else {
+                ""
+            }
+            connectedAddress.text = "${state.address}:${state.port}$audioBadge"
         }
 
         muteButton.setText(if (state.isMuted) R.string.unmute else R.string.mute)
@@ -784,7 +791,8 @@ class ListenActivity : AppCompatActivity() {
             }
             cameraFlipButton.text = "${getString(R.string.flipCamera)} ($nextLabel)"
             if (state.activeVideoResolution.isNotBlank()) {
-                videoResolutionBadge.text = state.activeVideoResolution
+                val codecTag = if (state.videoCodec == Protocol.VIDEO_CODEC_HEVC) "HEVC" else "H.264"
+                videoResolutionBadge.text = "${state.activeVideoResolution} • $codecTag"
                 videoResolutionBadge.visibility = View.VISIBLE
             } else {
                 videoResolutionBadge.visibility = View.GONE

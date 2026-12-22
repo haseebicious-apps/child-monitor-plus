@@ -93,9 +93,11 @@ class SessionRecorder(
     private var videoHasKeyFrame = false
     private var lastVideoPtsUs = -1L
     private var latestVideoConfig: ByteArray? = null
+    private var latestVideoIsHevc = false
     private var latestVideoWidth = 0
     private var latestVideoHeight = 0
     private var latestVideoRotation = 0
+    private var segmentVideoIsHevc = false
     private var segmentVideoWidth = 0
     private var segmentVideoHeight = 0
     private var segmentVideoRotation = 0
@@ -152,6 +154,7 @@ class SessionRecorder(
 
             if (cachedConfig != null && cachedConfig.isConfig) {
                 latestVideoConfig = cachedConfig.data
+                latestVideoIsHevc = cachedConfig.isHevc
                 latestVideoWidth = cachedConfig.width
                 latestVideoHeight = cachedConfig.height
                 latestVideoRotation = cachedConfig.rotationDegrees
@@ -237,12 +240,18 @@ class SessionRecorder(
 
     private fun handleVideoPacketInternal(pkt: Protocol.H264Packet) {
         if (pkt.isConfig) {
-            val dimsChanged = (pkt.width != latestVideoWidth || pkt.height != latestVideoHeight || pkt.rotationDegrees != latestVideoRotation)
+            val streamChanged = (
+                pkt.isHevc != latestVideoIsHevc ||
+                    pkt.width != latestVideoWidth ||
+                    pkt.height != latestVideoHeight ||
+                    pkt.rotationDegrees != latestVideoRotation
+                )
             latestVideoConfig = pkt.data
+            latestVideoIsHevc = pkt.isHevc
             latestVideoWidth = pkt.width
             latestVideoHeight = pkt.height
             latestVideoRotation = pkt.rotationDegrees
-            if (wantVideoMode && (muxer == null || dimsChanged)) {
+            if (wantVideoMode && (muxer == null || streamChanged)) {
                 rotateSegmentInternal(withVideo = true)
             }
             return
@@ -257,15 +266,19 @@ class SessionRecorder(
         }
 
         if (muxer == null) {
-            if (latestVideoConfig != null && latestVideoWidth > 0 && latestVideoHeight > 0) {
+            if (latestVideoConfig != null && latestVideoWidth > 0 && latestVideoHeight > 0 && latestVideoIsHevc == pkt.isHevc) {
                 openNewSegmentInternal(withVideo = true)
             } else {
                 return
             }
         }
 
-        if (pkt.width != segmentVideoWidth || pkt.height != segmentVideoHeight || pkt.rotationDegrees != segmentVideoRotation) {
-            if (latestVideoConfig != null) {
+        if (pkt.isHevc != segmentVideoIsHevc ||
+            pkt.width != segmentVideoWidth ||
+            pkt.height != segmentVideoHeight ||
+            pkt.rotationDegrees != segmentVideoRotation
+        ) {
+            if (latestVideoConfig != null && latestVideoIsHevc == pkt.isHevc) {
                 latestVideoWidth = pkt.width
                 latestVideoHeight = pkt.height
                 latestVideoRotation = pkt.rotationDegrees
@@ -304,9 +317,10 @@ class SessionRecorder(
     private fun startAacEncoderInternal(): Boolean {
         stopAacEncoderInternal()
         return try {
+            val aacBitrate = if (sampleRate >= 32_000) 64_000 else 32_000
             val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 32_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, aacBitrate)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
             val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -449,25 +463,36 @@ class SessionRecorder(
             if (withVideo) {
                 val cfg = latestVideoConfig
                 if (cfg != null && latestVideoWidth > 0 && latestVideoHeight > 0) {
+                    segmentVideoIsHevc = latestVideoIsHevc
                     segmentVideoWidth = latestVideoWidth
                     segmentVideoHeight = latestVideoHeight
                     segmentVideoRotation = latestVideoRotation
+                    val mime = if (segmentVideoIsHevc) {
+                        MediaFormat.MIMETYPE_VIDEO_HEVC
+                    } else {
+                        MediaFormat.MIMETYPE_VIDEO_AVC
+                    }
                     val vFmt = MediaFormat.createVideoFormat(
-                        MediaFormat.MIMETYPE_VIDEO_AVC,
+                        mime,
                         segmentVideoWidth,
                         segmentVideoHeight
                     )
-                    val split = H264NalUtils.splitSpsAndPps(cfg)
-                    if (split != null) {
-                        vFmt.setByteBuffer("csd-0", ByteBuffer.wrap(split.first))
-                        vFmt.setByteBuffer("csd-1", ByteBuffer.wrap(split.second))
-                    } else {
+                    if (segmentVideoIsHevc) {
                         vFmt.setByteBuffer("csd-0", ByteBuffer.wrap(cfg))
+                    } else {
+                        val split = H264NalUtils.splitSpsAndPps(cfg)
+                        if (split != null) {
+                            vFmt.setByteBuffer("csd-0", ByteBuffer.wrap(split.first))
+                            vFmt.setByteBuffer("csd-1", ByteBuffer.wrap(split.second))
+                        } else {
+                            vFmt.setByteBuffer("csd-0", ByteBuffer.wrap(cfg))
+                        }
                     }
                     newMuxer.setOrientationHint(segmentVideoRotation)
                     videoTrackIndex = newMuxer.addTrack(vFmt)
                 }
             } else {
+                segmentVideoIsHevc = false
                 segmentVideoWidth = 0
                 segmentVideoHeight = 0
                 segmentVideoRotation = 0

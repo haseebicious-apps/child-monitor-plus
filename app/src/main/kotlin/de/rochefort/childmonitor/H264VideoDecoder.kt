@@ -19,7 +19,9 @@
 package de.rochefort.childmonitor
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -32,7 +34,9 @@ class H264VideoDecoder(
     private var codec: MediaCodec? = null
     private var configuredW = 0
     private var configuredH = 0
+    private var configuredIsHevc = false
     private var cachedConfig: ByteArray? = null
+    private var cachedIsHevc = false
     private var waitingForKeyFrame = true
     private var lastRotation = 0
     private var lastIsFront = false
@@ -69,22 +73,24 @@ class H264VideoDecoder(
 
             if (pkt.isConfig) {
                 cachedConfig = pkt.data
-                // If resolution changed, reconfigure right away when surface is ready
-                if (codec != null && (pkt.width != configuredW || pkt.height != configuredH)) {
+                cachedIsHevc = pkt.isHevc
+                // If resolution or codec changed, reconfigure right away when surface is ready
+                if (codec != null && (pkt.width != configuredW || pkt.height != configuredH || pkt.isHevc != configuredIsHevc)) {
                     releaseCodecLocked()
                 }
                 val s = surface ?: return
                 if (codec == null) {
-                    configureCodecLocked(s, pkt.width, pkt.height, pkt.data)
+                    configureCodecLocked(s, pkt.width, pkt.height, pkt.isHevc, pkt.data)
                 }
                 return
             }
 
             val s = surface ?: return
-            if (codec == null || pkt.width != configuredW || pkt.height != configuredH) {
+            if (codec == null || pkt.width != configuredW || pkt.height != configuredH || pkt.isHevc != configuredIsHevc) {
                 val cfg = cachedConfig ?: return
+                if (cachedIsHevc != pkt.isHevc) return
                 releaseCodecLocked()
-                if (!configureCodecLocked(s, pkt.width, pkt.height, cfg)) {
+                if (!configureCodecLocked(s, pkt.width, pkt.height, pkt.isHevc, cfg)) {
                     return
                 }
             }
@@ -138,29 +144,54 @@ class H264VideoDecoder(
         }
     }
 
-    private fun configureCodecLocked(surface: Surface, width: Int, height: Int, configData: ByteArray): Boolean {
+    private fun configureCodecLocked(
+        surface: Surface,
+        width: Int,
+        height: Int,
+        isHevc: Boolean,
+        configData: ByteArray
+    ): Boolean {
         if (!surface.isValid) return false
+        val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         var newCodec: MediaCodec? = null
         return try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-            val split = H264NalUtils.splitSpsAndPps(configData)
-            if (split != null) {
-                format.setByteBuffer("csd-0", ByteBuffer.wrap(split.first))
-                format.setByteBuffer("csd-1", ByteBuffer.wrap(split.second))
-            } else {
-                format.setByteBuffer("csd-0", ByteBuffer.wrap(configData))
+            val match = CodecUtils.findBestVideoDecoder(mime)
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    match?.capabilities?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+                ) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
             }
-            newCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            if (isHevc) {
+                // HEVC expects VPS + SPS + PPS concatenated with Annex-B start codes in csd-0
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(configData))
+            } else {
+                val split = H264NalUtils.splitSpsAndPps(configData)
+                if (split != null) {
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(split.first))
+                    format.setByteBuffer("csd-1", ByteBuffer.wrap(split.second))
+                } else {
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(configData))
+                }
+            }
+            newCodec = if (match != null) {
+                MediaCodec.createByCodecName(match.name)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
             newCodec.configure(format, surface, null, 0)
             newCodec.start()
             codec = newCodec
             configuredW = width
             configuredH = height
+            configuredIsHevc = isHevc
             waitingForKeyFrame = true
-            Log.i(TAG, "Hardware H.264 decoder configured for ${width}x${height}")
+            Log.i(TAG, "Hardware ${if (isHevc) "HEVC" else "H.264"} decoder (${match?.name ?: "default"}) configured for ${width}x${height}")
             true
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to configure H.264 decoder for ${width}x${height}", e)
+            Log.e(TAG, "Failed to configure $mime decoder for ${width}x${height}", e)
             try { newCodec?.release() } catch (_: Exception) {}
             false
         }
