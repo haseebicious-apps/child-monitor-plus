@@ -71,6 +71,9 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var recordingBannerCard: View
     private lateinit var recordingBannerText: TextView
     private lateinit var stopRecordingBannerButton: Button
+    private lateinit var soundBoostBannerCard: View
+    private lateinit var soundBoostBannerText: TextView
+    private lateinit var restoreVolumeButton: Button
     private lateinit var incomingSpeakerBanner: View
     private lateinit var incomingSpeakerText: TextView
     private lateinit var callBannerCard: View
@@ -100,6 +103,11 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var childLightPermanentSwitch: MaterialSwitch
     private lateinit var childLightWhiteSwitch: MaterialSwitch
     private lateinit var lightSleepInfoButton: Button
+    private lateinit var autoBoostSwitch: MaterialSwitch
+    private lateinit var autoBoostOptionsContainer: View
+    private lateinit var autoBoostSensitivityButton: Button
+    private lateinit var autoBoostTargetButton: Button
+    private lateinit var autoBoostRestoreSwitch: MaterialSwitch
     private lateinit var remoteVideoContainer: View
     private lateinit var remoteVideoView: ZoomableVideoView
     private lateinit var waitingForVideoText: View
@@ -168,6 +176,9 @@ class ListenActivity : AppCompatActivity() {
         recordingBannerCard = findViewById(R.id.recordingBannerCard)
         recordingBannerText = findViewById(R.id.recordingBannerText)
         stopRecordingBannerButton = findViewById(R.id.stopRecordingBannerButton)
+        soundBoostBannerCard = findViewById(R.id.soundBoostBannerCard)
+        soundBoostBannerText = findViewById(R.id.soundBoostBannerText)
+        restoreVolumeButton = findViewById(R.id.restoreVolumeButton)
         incomingSpeakerBanner = findViewById(R.id.incomingSpeakerBanner)
         incomingSpeakerText = findViewById(R.id.incomingSpeakerText)
         callBannerCard = findViewById(R.id.callBannerCard)
@@ -197,6 +208,11 @@ class ListenActivity : AppCompatActivity() {
         childLightPermanentSwitch = findViewById(R.id.childLightPermanentSwitch)
         childLightWhiteSwitch = findViewById(R.id.childLightWhiteSwitch)
         lightSleepInfoButton = findViewById(R.id.lightSleepInfoButton)
+        autoBoostSwitch = findViewById(R.id.autoBoostSwitch)
+        autoBoostOptionsContainer = findViewById(R.id.autoBoostOptionsContainer)
+        autoBoostSensitivityButton = findViewById(R.id.autoBoostSensitivityButton)
+        autoBoostTargetButton = findViewById(R.id.autoBoostTargetButton)
+        autoBoostRestoreSwitch = findViewById(R.id.autoBoostRestoreSwitch)
         remoteVideoContainer = findViewById(R.id.remoteVideoContainer)
         remoteVideoView = findViewById(R.id.remoteVideoView)
         waitingForVideoText = findViewById(R.id.waitingForVideoText)
@@ -234,6 +250,33 @@ class ListenActivity : AppCompatActivity() {
 
         lightSleepInfoButton.setOnClickListener {
             showLightSleepInfoDialog()
+        }
+
+        restoreVolumeButton.setOnClickListener {
+            val st = listenService?.getCurrentState()
+            if (st?.isVolumeBoosted == true) {
+                listenService?.restorePreBoostVolume()
+            } else {
+                listenService?.dismissSoundBoostBanner()
+            }
+        }
+
+        autoBoostSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            listenService?.setAutoBoostEnabled(isChecked)
+        }
+
+        autoBoostSensitivityButton.setOnClickListener {
+            showAutoBoostSensitivityDialog()
+        }
+
+        autoBoostTargetButton.setOnClickListener {
+            showAutoBoostTargetDialog()
+        }
+
+        autoBoostRestoreSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            listenService?.setAutoBoostAutoRestore(isChecked)
         }
 
         cameraToggleButton.setOnClickListener {
@@ -666,6 +709,7 @@ class ListenActivity : AppCompatActivity() {
                 renderVideoControlsPanel(state)
                 renderTalkToBabyUi(state)
                 renderRecordingUi(state)
+                renderSoundBoostBanner(state)
             }
 
             ListenService.Status.RECONNECTING -> {
@@ -704,8 +748,67 @@ class ListenActivity : AppCompatActivity() {
         talkToBabyUnlockButton.visibility = View.GONE
         talkToBabyArmedCard.visibility = View.GONE
         recordingBannerCard.visibility = View.GONE
+        soundBoostBannerCard.visibility = View.GONE
         recordButton.visibility = View.GONE
         setVideoVisible(false)
+    }
+
+    private fun renderSoundBoostBanner(state: ListenService.ListenState) {
+        when {
+            state.isVolumeBoosted -> {
+                soundBoostBannerText.text = getString(R.string.autoBoostBannerActive, state.boostedVolumePercent)
+                restoreVolumeButton.setText(R.string.restoreVolume)
+                soundBoostBannerCard.visibility = View.VISIBLE
+            }
+
+            state.soundDetectedWhileMuted -> {
+                soundBoostBannerText.setText(R.string.autoBoostBannerMuted)
+                restoreVolumeButton.setText(R.string.dismiss)
+                soundBoostBannerCard.visibility = View.VISIBLE
+            }
+
+            else -> {
+                soundBoostBannerCard.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun showAutoBoostSensitivityDialog() {
+        val state = listenService?.getCurrentState() ?: return
+        val ids = arrayOf(
+            SoundSpikeDetector.Sensitivity.HIGH.id,
+            SoundSpikeDetector.Sensitivity.MEDIUM.id,
+            SoundSpikeDetector.Sensitivity.LOW.id
+        )
+        val labels = arrayOf(
+            getString(R.string.autoBoostSensitivityHigh),
+            getString(R.string.autoBoostSensitivityMedium),
+            getString(R.string.autoBoostSensitivityLow)
+        )
+        val currentIdx = ids.indexOf(state.autoBoostSensitivity).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.autoBoostSensitivityLabel)
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                listenService?.setAutoBoostSensitivity(ids[which])
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showAutoBoostTargetDialog() {
+        val state = listenService?.getCurrentState() ?: return
+        val targets = intArrayOf(80, 85, 90, 100)
+        val labels = targets.map { "$it%" }.toTypedArray()
+        val currentIdx = targets.indexOf(state.autoBoostTargetPercent).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.autoBoostTargetLabel)
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                listenService?.setAutoBoostTargetPercent(targets[which])
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun renderRecordingUi(state: ListenService.ListenState) {
@@ -861,6 +964,20 @@ class ListenActivity : AppCompatActivity() {
             childLightWhiteSwitch.isChecked = childLightWhiteUnlocked
             suppressControlCallbacks = false
         }
+
+        // Sync Smart Auto-Volume Boost controls
+        suppressControlCallbacks = true
+        autoBoostSwitch.isChecked = state.autoBoostEnabled
+        autoBoostOptionsContainer.visibility = if (state.autoBoostEnabled) View.VISIBLE else View.GONE
+        val sensLabel = when (state.autoBoostSensitivity) {
+            SoundSpikeDetector.Sensitivity.LOW.id -> getString(R.string.autoBoostSensitivityLow)
+            SoundSpikeDetector.Sensitivity.MEDIUM.id -> getString(R.string.autoBoostSensitivityMedium)
+            else -> getString(R.string.autoBoostSensitivityHigh)
+        }
+        autoBoostSensitivityButton.text = "${getString(R.string.autoBoostSensitivityLabel)}: $sensLabel ▾"
+        autoBoostTargetButton.text = "${getString(R.string.autoBoostTargetLabel)}: ${state.autoBoostTargetPercent}% ▾"
+        autoBoostRestoreSwitch.isChecked = state.autoBoostAutoRestore
+        suppressControlCallbacks = false
     }
 
     private fun renderTalkToBabyUi(state: ListenService.ListenState) {

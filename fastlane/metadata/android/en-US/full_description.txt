@@ -9,6 +9,7 @@
 <li>Auto-negotiated hardware HEVC (H.265) and H.264 remote camera viewing up to each lens's native resolution (up to 4K, capped at 30 fps for low-light intake) with low-latency GPU pinch-to-zoom, selectable and auto-adaptive quality, dark-room exposure control, and a sleep-safe Red-by-default child screen night-light.</li>
 <li>Optional parent-side recording in crash-safe 5-minute clips (audio-only or video + audio) with battery/storage warning and live free-space readout.</li>
 <li>Two-step Talk to Baby Room (tap to arm, hold to speak, auto-locks for safety) to soothe your child through the child device's speaker while keeping other listening parents informed.</li>
+<li>Smart Auto-Volume Boost: adapts to room noise (fans or white noise) and raises lowered parent media volume automatically when crying or child sounds are detected (capped safely at 65% on headphones).</li>
 <li>Loud repeating disconnect safety alarm with vibration if audio stops arriving unexpectedly.</li>
 <li>Optional 4-digit PIN protection on the child device with HMAC-SHA256 verification, remembered parent devices, and per-device revocation.</li>
 <li>Overnight screen-off reliability with wake/Wi-Fi locks, keepalive heartbeats, and automatic reconnect after brief Wi-Fi drops.</li>

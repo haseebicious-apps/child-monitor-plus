@@ -232,6 +232,25 @@ class DevicePrefs(context: Context) {
         get() = prefs.getString(KEY_PREFERRED_VIDEO_QUALITY, Protocol.QUALITY_AUTO) ?: Protocol.QUALITY_AUTO
         set(value) = prefs.edit().putString(KEY_PREFERRED_VIDEO_QUALITY, value).apply()
 
+    // --- Parent device: Smart Auto-Volume Boost on cry/sound detection ---
+
+    var autoBoostEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_BOOST_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_BOOST_ENABLED, value).apply()
+
+    var autoBoostSensitivity: String
+        get() = prefs.getString(KEY_AUTO_BOOST_SENSITIVITY, SoundSpikeDetector.Sensitivity.HIGH.id)
+            ?: SoundSpikeDetector.Sensitivity.HIGH.id
+        set(value) = prefs.edit().putString(KEY_AUTO_BOOST_SENSITIVITY, value).apply()
+
+    var autoBoostTargetPercent: Int
+        get() = prefs.getInt(KEY_AUTO_BOOST_TARGET_PCT, 85).coerceIn(50, 100)
+        set(value) = prefs.edit().putInt(KEY_AUTO_BOOST_TARGET_PCT, value.coerceIn(50, 100)).apply()
+
+    var autoBoostAutoRestore: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_BOOST_AUTO_RESTORE, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_BOOST_AUTO_RESTORE, value).apply()
+
     fun themeModeToNightMode(): Int {
         return when (themeMode) {
             THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
@@ -255,6 +274,10 @@ class DevicePrefs(context: Context) {
         private const val KEY_REMOTE_CAMERA_ENABLED = "remote_camera_enabled"
         private const val KEY_PROMPTED_PERMISSIONS = "prompted_startup_permissions"
         private const val KEY_PREFERRED_VIDEO_QUALITY = "preferred_video_quality"
+        private const val KEY_AUTO_BOOST_ENABLED = "auto_boost_enabled"
+        private const val KEY_AUTO_BOOST_SENSITIVITY = "auto_boost_sensitivity"
+        private const val KEY_AUTO_BOOST_TARGET_PCT = "auto_boost_target_pct"
+        private const val KEY_AUTO_BOOST_AUTO_RESTORE = "auto_boost_auto_restore"
 
         const val THEME_SYSTEM = "system"
         const val THEME_LIGHT = "light"

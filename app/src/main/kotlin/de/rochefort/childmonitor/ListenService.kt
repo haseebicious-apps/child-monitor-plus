@@ -31,7 +31,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -135,7 +137,14 @@ class ListenService : Service() {
         val recordingHasVideo: Boolean = false,
         val recordingElapsedSec: Long = 0L,
         val recordingClipsSaved: Int = 0,
-        val freeStorageBytes: Long = 0L
+        val freeStorageBytes: Long = 0L,
+        val autoBoostEnabled: Boolean = true,
+        val autoBoostSensitivity: String = SoundSpikeDetector.Sensitivity.HIGH.id,
+        val autoBoostTargetPercent: Int = 85,
+        val autoBoostAutoRestore: Boolean = false,
+        val isVolumeBoosted: Boolean = false,
+        val boostedVolumePercent: Int = 0,
+        val soundDetectedWhileMuted: Boolean = false
     )
 
     private val binder: IBinder = ListenBinder()
@@ -145,6 +154,26 @@ class ListenService : Service() {
     private lateinit var prefs: DevicePrefs
     private lateinit var notificationManager: NotificationManager
     private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var audioManager: AudioManager
+
+    // Adaptive cry/sound spike detector & smart volume boost
+    private val soundDetector = SoundSpikeDetector()
+    @Volatile
+    private var autoBoostEnabled: Boolean = true
+    @Volatile
+    private var autoBoostSensitivity: SoundSpikeDetector.Sensitivity = SoundSpikeDetector.Sensitivity.HIGH
+    @Volatile
+    private var autoBoostTargetPercent: Int = 85
+    @Volatile
+    private var autoBoostAutoRestore: Boolean = false
+    @Volatile
+    private var savedPreBoostVolume: Int? = null
+    @Volatile
+    private var lastObservedMediaVolume: Int = -1
+    @Volatile
+    private var lastLoudSoundMs: Long = 0L
+    @Volatile
+    private var manualSnoozeUntilMs: Long = 0L
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -228,8 +257,13 @@ class ListenService : Service() {
         super.onCreate()
         prefs = DevicePrefs(this)
         desiredVideoQuality = prefs.preferredVideoQuality
+        autoBoostEnabled = prefs.autoBoostEnabled
+        autoBoostSensitivity = SoundSpikeDetector.Sensitivity.fromId(prefs.autoBoostSensitivity)
+        autoBoostTargetPercent = prefs.autoBoostTargetPercent
+        autoBoostAutoRestore = prefs.autoBoostAutoRestore
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         sessionRecorder = SessionRecorder(
             context = this,
             onStatusChanged = { rec ->
@@ -307,8 +341,205 @@ class ListenService : Service() {
     fun toggleMute(): Boolean {
         val nowMuted = !muted.get()
         muted.set(nowMuted)
-        updateState(currentState.copy(isMuted = nowMuted))
+        updateState(
+            currentState.copy(
+                isMuted = nowMuted,
+                soundDetectedWhileMuted = if (!nowMuted) false else currentState.soundDetectedWhileMuted
+            )
+        )
         return nowMuted
+    }
+
+    // --- Smart Auto-Volume Boost Controls ---
+
+    fun setAutoBoostEnabled(enabled: Boolean) {
+        autoBoostEnabled = enabled
+        prefs.autoBoostEnabled = enabled
+        if (!enabled) {
+            savedPreBoostVolume = null
+            updateState(
+                currentState.copy(
+                    autoBoostEnabled = false,
+                    isVolumeBoosted = false,
+                    soundDetectedWhileMuted = false
+                )
+            )
+        } else {
+            soundDetector.reset()
+            manualSnoozeUntilMs = 0L
+            updateState(currentState.copy(autoBoostEnabled = true))
+        }
+    }
+
+    fun setAutoBoostSensitivity(sensitivityId: String) {
+        val sens = SoundSpikeDetector.Sensitivity.fromId(sensitivityId)
+        autoBoostSensitivity = sens
+        prefs.autoBoostSensitivity = sens.id
+        updateState(currentState.copy(autoBoostSensitivity = sens.id))
+    }
+
+    fun setAutoBoostTargetPercent(percent: Int) {
+        val clamped = percent.coerceIn(50, 100)
+        autoBoostTargetPercent = clamped
+        prefs.autoBoostTargetPercent = clamped
+        updateState(currentState.copy(autoBoostTargetPercent = clamped))
+    }
+
+    fun setAutoBoostAutoRestore(enabled: Boolean) {
+        autoBoostAutoRestore = enabled
+        prefs.autoBoostAutoRestore = enabled
+        updateState(currentState.copy(autoBoostAutoRestore = enabled))
+    }
+
+    fun restorePreBoostVolume() {
+        val prevVol = savedPreBoostVolume
+        savedPreBoostVolume = null
+        if (prevVol != null) {
+            try {
+                audioManager.setStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    prevVol.coerceAtLeast(0),
+                    AudioManager.FLAG_SHOW_UI
+                )
+                lastObservedMediaVolume = prevVol
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not restore media volume: ${e.message}")
+            }
+        }
+        manualSnoozeUntilMs = SystemClock.elapsedRealtime() + MANUAL_RESTORE_SNOOZE_MS
+        updateState(
+            currentState.copy(
+                isVolumeBoosted = false,
+                soundDetectedWhileMuted = false
+            )
+        )
+    }
+
+    fun dismissSoundBoostBanner() {
+        savedPreBoostVolume = null
+        updateState(
+            currentState.copy(
+                isVolumeBoosted = false,
+                soundDetectedWhileMuted = false
+            )
+        )
+    }
+
+    private fun isHeadsetOutputActive(): Boolean {
+        return try {
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            devices.any { d ->
+                d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && d.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun processBabySoundForAutoBoost(pcm: ShortArray, sampleCount: Int, sampleRate: Int) {
+        if (!autoBoostEnabled) return
+        if (currentState.isSpeakingToChild) return
+
+        val now = SystemClock.elapsedRealtime()
+        val result = soundDetector.processChunk(pcm, sampleCount, sampleRate, autoBoostSensitivity)
+
+        val maxVol = try {
+            audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        } catch (_: Exception) {
+            0
+        }
+        val curVol = try {
+            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        } catch (_: Exception) {
+            -1
+        }
+
+        // Respect manual volume-down by the parent: never fight their thumb!
+        if (curVol >= 0) {
+            if (lastObservedMediaVolume >= 0 && curVol < lastObservedMediaVolume) {
+                manualSnoozeUntilMs = now + MANUAL_LOWER_SNOOZE_MS
+                savedPreBoostVolume = null
+                if (currentState.isVolumeBoosted) {
+                    updateState(currentState.copy(isVolumeBoosted = false))
+                }
+            }
+            lastObservedMediaVolume = curVol
+        }
+
+        if (result.isCurrentlyLoud) {
+            lastLoudSoundMs = now
+        }
+
+        if (result.triggered) {
+            if (muted.get()) {
+                if (!currentState.soundDetectedWhileMuted) {
+                    updateState(currentState.copy(soundDetectedWhileMuted = true))
+                }
+            } else if (now >= manualSnoozeUntilMs && maxVol > 0 && curVol >= 0) {
+                // Ear-safety cap when headphones/Bluetooth earbuds are connected
+                val effectivePercent = if (isHeadsetOutputActive()) {
+                    minOf(autoBoostTargetPercent, HEADSET_SAFE_MAX_PERCENT)
+                } else {
+                    autoBoostTargetPercent
+                }
+                val targetVol = kotlin.math.ceil(maxVol * effectivePercent / 100.0)
+                    .toInt()
+                    .coerceIn(1, maxVol)
+                if (curVol < targetVol) {
+                    if (savedPreBoostVolume == null) {
+                        savedPreBoostVolume = curVol
+                    }
+                    try {
+                        audioManager.setStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            targetVol,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        lastObservedMediaVolume = targetVol
+                        Log.i(
+                            TAG,
+                            "Sound spike detected (%.1f dB vs floor %.1f dB): boosted media volume %d -> %d (%d%%)"
+                                .format(result.currentDb, result.noiseFloorDb, curVol, targetVol, effectivePercent)
+                        )
+                        updateState(
+                            currentState.copy(
+                                isVolumeBoosted = true,
+                                boostedVolumePercent = effectivePercent,
+                                soundDetectedWhileMuted = false
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to auto-boost media volume: ${e.message}")
+                    }
+                }
+            }
+        } else {
+            // Clear muted-sound indicator after brief quiet
+            if (currentState.soundDetectedWhileMuted && lastLoudSoundMs > 0L && now - lastLoudSoundMs >= 8_000L) {
+                updateState(currentState.copy(soundDetectedWhileMuted = false))
+            }
+            // Optional auto-restore back to pre-boost quiet volume after 30s of silence
+            if (autoBoostAutoRestore &&
+                currentState.isVolumeBoosted &&
+                savedPreBoostVolume != null &&
+                lastLoudSoundMs > 0L &&
+                now - lastLoudSoundMs >= AUTO_RESTORE_QUIET_MS
+            ) {
+                val prev = savedPreBoostVolume!!
+                savedPreBoostVolume = null
+                try {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, prev, 0)
+                    lastObservedMediaVolume = prev
+                } catch (_: Exception) {
+                }
+                updateState(currentState.copy(isVolumeBoosted = false))
+            }
+        }
     }
 
     fun silenceAlarm() {
@@ -789,6 +1020,11 @@ class ListenService : Service() {
         wantVideo.set(false)
         h264Decoder.reset()
         latestH264Config = null
+        soundDetector.reset()
+        savedPreBoostVolume = null
+        lastObservedMediaVolume = -1
+        lastLoudSoundMs = 0L
+        manualSnoozeUntilMs = 0L
         notificationManager.cancel(CALL_ALERT_NOTIFICATION_ID)
         sessionGen.incrementAndGet()
         synchronized(reconnectWakeLockObj) {
@@ -828,7 +1064,11 @@ class ListenService : Service() {
                 allListeners = emptyList(),
                 otherListeners = emptyList(),
                 isMuted = muted.get(),
-                videoQuality = desiredVideoQuality
+                videoQuality = desiredVideoQuality,
+                autoBoostEnabled = autoBoostEnabled,
+                autoBoostSensitivity = autoBoostSensitivity.id,
+                autoBoostTargetPercent = autoBoostTargetPercent,
+                autoBoostAutoRestore = autoBoostAutoRestore
             )
         )
 
@@ -1156,6 +1396,15 @@ class ListenService : Service() {
                 wantVideo.set(false)
             }
 
+            soundDetector.reset()
+            savedPreBoostVolume = null
+            lastObservedMediaVolume = try {
+                audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            } catch (_: Exception) {
+                -1
+            }
+            lastLoudSoundMs = 0L
+
             onConnected()
             updateState(
                 currentState.copy(
@@ -1175,7 +1424,13 @@ class ListenService : Service() {
                     childLightTemporary = hello.lightTemporary,
                     childLightColor = hello.lightColor,
                     isSpeakingToChild = false,
-                    freeStorageBytes = SessionRecorder.getFreeStorageBytes()
+                    freeStorageBytes = SessionRecorder.getFreeStorageBytes(),
+                    autoBoostEnabled = autoBoostEnabled,
+                    autoBoostSensitivity = autoBoostSensitivity.id,
+                    autoBoostTargetPercent = autoBoostTargetPercent,
+                    autoBoostAutoRestore = autoBoostAutoRestore,
+                    isVolumeBoosted = false,
+                    soundDetectedWhileMuted = false
                 )
             )
 
@@ -1207,6 +1462,7 @@ class ListenService : Service() {
                             if (activeOpus != null) {
                                 activeOpus.decode(frame.payload) { pcm, decoded ->
                                     if (decoded > 0) {
+                                        processBabySoundForAutoBoost(pcm, decoded, sampleRate)
                                         if (!muted.get()) {
                                             babyTrack.write(pcm, 0, decoded)
                                         }
@@ -1227,6 +1483,7 @@ class ListenService : Service() {
                                 }
                                 val decoded = AudioCodecDefines.CODEC.decode(babyDecodedBuffer, frame.payload, len, 0)
                                 if (decoded > 0) {
+                                    processBabySoundForAutoBoost(babyDecodedBuffer, decoded, sampleRate)
                                     if (!muted.get()) {
                                         babyTrack.write(babyDecodedBuffer, 0, decoded)
                                     }
@@ -1961,5 +2218,9 @@ class ListenService : Service() {
         private const val OUTAGE_ALARM_DELAY_MS = 3_500L
         private const val ALARM_REPEAT_INTERVAL_MS = 7_000L
         private const val CHILD_SPEAK_TARGET = "__CHILD_ROOM__"
+        private const val HEADSET_SAFE_MAX_PERCENT = 65
+        private const val MANUAL_LOWER_SNOOZE_MS = 25_000L
+        private const val MANUAL_RESTORE_SNOOZE_MS = 10_000L
+        private const val AUTO_RESTORE_QUIET_MS = 30_000L
     }
 }

@@ -174,7 +174,7 @@
     <string name="waitingForVideo">Starting camera…</string>
 
     <!-- Camera quality, exposure, zoom, child night-light, and Talk-to-Baby -->
-    <string name="videoSettings">Video Controls</string>
+    <string name="videoSettings">Controls</string>
     <string name="hideControls">Hide Controls</string>
     <string name="qualityLabel">Quality</string>
     <string name="qualityAuto">Auto (Best)</string>
@@ -219,4 +219,18 @@
     <string name="recordingSavedToast">Recording saved (%1$d clip(s) in Child Monitor Plus folder)</string>
     <string name="recordingFailedToast">Could not start recording on this device.</string>
     <string name="questionMark">\?</string>
+
+    <!-- Smart Auto-Volume Boost on Sound/Cry Detection -->
+    <string name="autoBoostTitle">Auto-Boost Low Volume</string>
+    <string name="autoBoostDesc">Adapts to room noise (fans or white noise) and raises phone media volume if a cry or sound is heard. Capped at 65% on headphones.</string>
+    <string name="autoBoostSensitivityLabel">Sensitivity</string>
+    <string name="autoBoostSensitivityHigh">High</string>
+    <string name="autoBoostSensitivityMedium">Medium</string>
+    <string name="autoBoostSensitivityLow">Low</string>
+    <string name="autoBoostTargetLabel">Boost To</string>
+    <string name="autoBoostRestoreSwitch">Auto-restore after 30s quiet</string>
+    <string name="autoBoostBannerActive">Sound detected — volume boosted to %1$d%%</string>
+    <string name="autoBoostBannerMuted">Sound detected in child\'s room (app is muted)</string>
+    <string name="restoreVolume">Restore</string>
+    <string name="dismiss">Dismiss</string>
 </resources>
