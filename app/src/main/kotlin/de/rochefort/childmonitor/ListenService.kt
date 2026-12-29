@@ -132,6 +132,10 @@ class ListenService : Service() {
         val childLightBrightness: Int = 0,
         val childLightTemporary: Boolean = true,
         val childLightColor: String = Protocol.LIGHT_COLOR_RED,
+        val flashAllowed: Boolean = false,
+        val flashLevel: Int = 0,
+        val flashMaxLevel: Int = 1,
+        val flashTemporary: Boolean = true,
         val isSpeakingToChild: Boolean = false,
         val isRecording: Boolean = false,
         val recordingHasVideo: Boolean = false,
@@ -682,6 +686,24 @@ class ListenService : Service() {
             Protocol.Frame(
                 Protocol.FRAME_CHILD_LIGHT_CONTROL,
                 Protocol.encodeChildLightControl(clamped, temporary, durationSec = 30, color = effectiveColor)
+            )
+        )
+    }
+
+    fun setChildFlash(level: Int, temporary: Boolean) {
+        val s = currentState
+        if (s.status != Status.LISTENING || !s.flashAllowed) return
+        val clamped = level.coerceIn(0, s.flashMaxLevel.coerceAtLeast(1))
+        updateState(
+            s.copy(
+                flashLevel = clamped,
+                flashTemporary = temporary
+            )
+        )
+        enqueueControlOutbound(
+            Protocol.Frame(
+                Protocol.FRAME_CHILD_FLASH_CONTROL,
+                Protocol.encodeChildFlashControl(clamped, temporary, durationSec = 30)
             )
         )
     }
@@ -1423,6 +1445,10 @@ class ListenService : Service() {
                     childLightBrightness = hello.lightBrightness,
                     childLightTemporary = hello.lightTemporary,
                     childLightColor = hello.lightColor,
+                    flashAllowed = hello.flashAllowed,
+                    flashLevel = hello.flashLevel,
+                    flashMaxLevel = hello.flashMaxLevel,
+                    flashTemporary = hello.flashTemporary,
                     isSpeakingToChild = false,
                     freeStorageBytes = SessionRecorder.getFreeStorageBytes(),
                     autoBoostEnabled = autoBoostEnabled,
@@ -1511,6 +1537,10 @@ class ListenService : Service() {
 
                     Protocol.FRAME_CHILD_LIGHT_STATE -> {
                         handleIncomingChildLightState(frame.payload)
+                    }
+
+                    Protocol.FRAME_CHILD_FLASH_STATE -> {
+                        handleIncomingChildFlashState(frame.payload)
                     }
 
                     Protocol.FRAME_INTERCOM_AUDIO -> {
@@ -1806,6 +1836,22 @@ class ListenService : Service() {
             )
         } catch (e: Exception) {
             Log.w(TAG, "Failed to parse child light state", e)
+        }
+    }
+
+    private fun handleIncomingChildFlashState(payload: ByteArray) {
+        try {
+            val fs = Protocol.decodeChildFlashState(payload)
+            updateState(
+                currentState.copy(
+                    flashAllowed = fs.allowed,
+                    flashLevel = if (fs.allowed) fs.level else 0,
+                    flashMaxLevel = fs.maxLevel.coerceAtLeast(1),
+                    flashTemporary = fs.temporary
+                )
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse child flash state", e)
         }
     }
 

@@ -103,6 +103,15 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var childLightPermanentSwitch: MaterialSwitch
     private lateinit var childLightWhiteSwitch: MaterialSwitch
     private lateinit var lightSleepInfoButton: Button
+    private lateinit var rearFlashSection: View
+    private lateinit var rearFlashValueText: TextView
+    private lateinit var rearFlashSeekBar: SeekBar
+    private lateinit var rearFlashBinaryRow: View
+    private lateinit var rearFlashToggleSwitch: MaterialSwitch
+    private lateinit var rearFlashFrontHint: View
+    private lateinit var rearFlashModeRow: View
+    private lateinit var rearFlashModeText: TextView
+    private lateinit var rearFlashPermanentSwitch: MaterialSwitch
     private lateinit var autoBoostSwitch: MaterialSwitch
     private lateinit var autoBoostOptionsContainer: View
     private lateinit var autoBoostSensitivityButton: Button
@@ -129,6 +138,7 @@ class ListenActivity : AppCompatActivity() {
     private var hasShownZoomHintThisSession: Boolean = false
     private var isTrackingExposure: Boolean = false
     private var isTrackingLight: Boolean = false
+    private var isTrackingFlash: Boolean = false
     private var suppressControlCallbacks: Boolean = false
     private var childLightWhiteUnlocked: Boolean = false
     private var lastExposureMin: Int = 0
@@ -208,6 +218,15 @@ class ListenActivity : AppCompatActivity() {
         childLightPermanentSwitch = findViewById(R.id.childLightPermanentSwitch)
         childLightWhiteSwitch = findViewById(R.id.childLightWhiteSwitch)
         lightSleepInfoButton = findViewById(R.id.lightSleepInfoButton)
+        rearFlashSection = findViewById(R.id.rearFlashSection)
+        rearFlashValueText = findViewById(R.id.rearFlashValueText)
+        rearFlashSeekBar = findViewById(R.id.rearFlashSeekBar)
+        rearFlashBinaryRow = findViewById(R.id.rearFlashBinaryRow)
+        rearFlashToggleSwitch = findViewById(R.id.rearFlashToggleSwitch)
+        rearFlashFrontHint = findViewById(R.id.rearFlashFrontHint)
+        rearFlashModeRow = findViewById(R.id.rearFlashModeRow)
+        rearFlashModeText = findViewById(R.id.rearFlashModeText)
+        rearFlashPermanentSwitch = findViewById(R.id.rearFlashPermanentSwitch)
         autoBoostSwitch = findViewById(R.id.autoBoostSwitch)
         autoBoostOptionsContainer = findViewById(R.id.autoBoostOptionsContainer)
         autoBoostSensitivityButton = findViewById(R.id.autoBoostSensitivityButton)
@@ -277,6 +296,46 @@ class ListenActivity : AppCompatActivity() {
         autoBoostRestoreSwitch.setOnCheckedChangeListener { _, isChecked ->
             if (suppressControlCallbacks) return@setOnCheckedChangeListener
             listenService?.setAutoBoostAutoRestore(isChecked)
+        }
+
+        rearFlashSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (suppressControlCallbacks || !fromUser) return
+                val maxLvl = seekBar?.max ?: 1
+                rearFlashValueText.text = formatFlashLabel(progress, maxLvl)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isTrackingFlash = true
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isTrackingFlash = false
+                val level = seekBar?.progress ?: 0
+                listenService?.setChildFlash(level, temporary = !rearFlashPermanentSwitch.isChecked)
+            }
+        })
+
+        rearFlashToggleSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            listenService?.setChildFlash(
+                level = if (isChecked) 1 else 0,
+                temporary = !rearFlashPermanentSwitch.isChecked
+            )
+        }
+
+        rearFlashPermanentSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressControlCallbacks) return@setOnCheckedChangeListener
+            rearFlashModeText.setText(
+                if (isChecked) R.string.childLightPermanent else R.string.childLightTemporary
+            )
+            if (isChecked) {
+                Toast.makeText(this, R.string.parentRearFlashHeatHint, Toast.LENGTH_SHORT).show()
+            }
+            val currentLvl = listenService?.getCurrentState()?.flashLevel ?: 0
+            if (currentLvl > 0) {
+                listenService?.setChildFlash(currentLvl, temporary = !isChecked)
+            }
         }
 
         cameraToggleButton.setOnClickListener {
@@ -965,6 +1024,43 @@ class ListenActivity : AppCompatActivity() {
             suppressControlCallbacks = false
         }
 
+        // Conditional Rear Flash controls — completely hidden unless enabled & tested on child device
+        if (!state.flashAllowed) {
+            rearFlashSection.visibility = View.GONE
+        } else {
+            rearFlashSection.visibility = View.VISIBLE
+            val blockedByFront = state.videoEnabled && state.cameraFacing == Protocol.CAMERA_FRONT
+            if (!isTrackingFlash) {
+                suppressControlCallbacks = true
+                rearFlashValueText.text = formatFlashLabel(state.flashLevel, state.flashMaxLevel)
+                val isPermanentFlash = !state.flashTemporary
+                rearFlashPermanentSwitch.isChecked = isPermanentFlash
+                rearFlashModeText.setText(
+                    if (isPermanentFlash) R.string.childLightPermanent else R.string.childLightTemporary
+                )
+                if (blockedByFront) {
+                    rearFlashFrontHint.visibility = View.VISIBLE
+                    rearFlashSeekBar.visibility = View.GONE
+                    rearFlashBinaryRow.visibility = View.GONE
+                    rearFlashModeRow.visibility = View.GONE
+                } else {
+                    rearFlashFrontHint.visibility = View.GONE
+                    rearFlashModeRow.visibility = View.VISIBLE
+                    if (state.flashMaxLevel > 1) {
+                        rearFlashSeekBar.visibility = View.VISIBLE
+                        rearFlashBinaryRow.visibility = View.GONE
+                        rearFlashSeekBar.max = state.flashMaxLevel
+                        rearFlashSeekBar.progress = state.flashLevel.coerceIn(0, state.flashMaxLevel)
+                    } else {
+                        rearFlashSeekBar.visibility = View.GONE
+                        rearFlashBinaryRow.visibility = View.VISIBLE
+                        rearFlashToggleSwitch.isChecked = state.flashLevel > 0
+                    }
+                }
+                suppressControlCallbacks = false
+            }
+        }
+
         // Sync Smart Auto-Volume Boost controls
         suppressControlCallbacks = true
         autoBoostSwitch.isChecked = state.autoBoostEnabled
@@ -1039,6 +1135,15 @@ class ListenActivity : AppCompatActivity() {
     }
 
     private fun formatExposure(ev: Int): String = if (ev > 0) "+$ev" else "$ev"
+
+    private fun formatFlashLabel(level: Int, maxLevel: Int): String {
+        if (level <= 0) return getString(R.string.childLightOff)
+        return if (maxLevel > 1) {
+            getString(R.string.parentRearFlashLevel, level, maxLevel)
+        } else {
+            getString(R.string.parentRearFlashOn)
+        }
+    }
 
     private fun formatLightLabel(percent: Int, color: String): String {
         if (percent <= 0) return getString(R.string.childLightOff)

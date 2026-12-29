@@ -74,6 +74,10 @@ object Protocol {
     const val FRAME_CHILD_LIGHT_CONTROL: Byte = 0x33
     const val FRAME_CHILD_LIGHT_STATE: Byte = 0x34
 
+    // Remote child rear flashlight control (opt-in & tested on child device first)
+    const val FRAME_CHILD_FLASH_CONTROL: Byte = 0x36
+    const val FRAME_CHILD_FLASH_STATE: Byte = 0x37
+
     const val LIGHT_COLOR_RED = "red"
     const val LIGHT_COLOR_WHITE = "white"
 
@@ -141,7 +145,11 @@ object Protocol {
         val hevcSupported: Boolean = false,
         val lightBrightness: Int = 0,
         val lightTemporary: Boolean = true,
-        val lightColor: String = LIGHT_COLOR_RED
+        val lightColor: String = LIGHT_COLOR_RED,
+        val flashAllowed: Boolean = false,
+        val flashLevel: Int = 0,
+        val flashMaxLevel: Int = 1,
+        val flashTemporary: Boolean = true
     ) {
         fun toJsonBytes(): ByteArray {
             val obj = JSONObject()
@@ -158,6 +166,10 @@ object Protocol {
                 .put("lightBrightness", lightBrightness)
                 .put("lightTemporary", lightTemporary)
                 .put("lightColor", lightColor)
+                .put("flashAllowed", flashAllowed)
+                .put("flashLevel", flashLevel)
+                .put("flashMaxLevel", flashMaxLevel)
+                .put("flashTemporary", flashTemporary)
             return obj.toString().toByteArray(Charsets.UTF_8)
         }
 
@@ -179,7 +191,11 @@ object Protocol {
                     hevcSupported = obj.optBoolean("hevcSupported", false),
                     lightBrightness = obj.optInt("lightBrightness", 0),
                     lightTemporary = obj.optBoolean("lightTemporary", true),
-                    lightColor = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
+                    lightColor = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED,
+                    flashAllowed = obj.optBoolean("flashAllowed", false),
+                    flashLevel = obj.optInt("flashLevel", 0).coerceAtLeast(0),
+                    flashMaxLevel = obj.optInt("flashMaxLevel", 1).coerceAtLeast(1),
+                    flashTemporary = obj.optBoolean("flashTemporary", true)
                 )
             }
         }
@@ -668,6 +684,68 @@ object Protocol {
             brightness = obj.optInt("brightness", 0).coerceIn(0, 100),
             temporary = obj.optBoolean("temporary", true),
             color = if (color == LIGHT_COLOR_WHITE) LIGHT_COLOR_WHITE else LIGHT_COLOR_RED
+        )
+    }
+
+    // --- Remote Child Rear Flashlight Helpers ---
+
+    data class ChildFlashControlMsg(
+        val level: Int,
+        val temporary: Boolean,
+        val durationSec: Int = 30
+    )
+
+    data class ChildFlashStateMsg(
+        val allowed: Boolean,
+        val level: Int,
+        val maxLevel: Int,
+        val temporary: Boolean
+    )
+
+    fun encodeChildFlashControl(
+        level: Int,
+        temporary: Boolean,
+        durationSec: Int = 30
+    ): ByteArray {
+        return JSONObject()
+            .put("level", level.coerceAtLeast(0))
+            .put("temporary", temporary)
+            .put("durationSec", durationSec.coerceIn(5, 300))
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeChildFlashControl(bytes: ByteArray): ChildFlashControlMsg {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        return ChildFlashControlMsg(
+            level = obj.optInt("level", 0).coerceAtLeast(0),
+            temporary = obj.optBoolean("temporary", true),
+            durationSec = obj.optInt("durationSec", 30).coerceIn(5, 300)
+        )
+    }
+
+    fun encodeChildFlashState(
+        allowed: Boolean,
+        level: Int,
+        maxLevel: Int,
+        temporary: Boolean
+    ): ByteArray {
+        return JSONObject()
+            .put("allowed", allowed)
+            .put("level", level.coerceAtLeast(0))
+            .put("maxLevel", maxLevel.coerceAtLeast(1))
+            .put("temporary", temporary)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+    }
+
+    fun decodeChildFlashState(bytes: ByteArray): ChildFlashStateMsg {
+        val obj = JSONObject(String(bytes, Charsets.UTF_8))
+        return ChildFlashStateMsg(
+            allowed = obj.optBoolean("allowed", false),
+            level = obj.optInt("level", 0).coerceAtLeast(0),
+            maxLevel = obj.optInt("maxLevel", 1).coerceAtLeast(1),
+            temporary = obj.optBoolean("temporary", true)
         )
     }
 

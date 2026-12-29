@@ -233,4 +233,27 @@
     <string name="autoBoostBannerMuted">Sound detected in child\'s room (app is muted)</string>
     <string name="restoreVolume">Restore</string>
     <string name="dismiss">Dismiss</string>
+
+    <!-- Advanced Opt-In Remote Rear Flash (Red Filter Setup) -->
+    <string name="remoteFlashTitle">Advanced: Remote Rear Flash</string>
+    <string name="allowRemoteFlash">Allow parents to toggle rear flashlight</string>
+    <string name="remoteFlashDesc">Hidden on parent devices until enabled and tested here. Cover the rear LED with red filter film before using in a dark nursery.</string>
+    <string name="flashDisabledStatus">Disabled (off by default for sleep safety)</string>
+    <string name="flashStandbyStatus">Enabled &amp; tested — standby (%1$s)</string>
+    <string name="flashActiveStatus">Rear flash ON (%1$s)</string>
+    <string name="flashCapabilitiesLevels">adjustable 1–%1$d levels</string>
+    <string name="flashCapabilitiesOnOff">On / Off only on this device</string>
+    <string name="flashTurnOffNow">Turn Flash Off</string>
+    <string name="flashSetupDialogTitle">Rear Flashlight Safety &amp; Red Filter Guide</string>
+    <string name="flashSetupDialogMessage">Phone camera flashes emit intense white/blue light that can startle or wake a sleeping child and suppress melatonin.\n\nBefore enabling this for tripod / rear-camera mounting:\n• Cover ONLY the rear LED flash with red filter gel or red film (do not cover the camera lens glass, or red light will fog the video).\n• On older phones without brightness steps, layer 2–3 sheets of red film to dim the glow.\n• Check LED warmth before leaving it on continuously.\n\nTap "Test Flash (3s)" below to verify your red filter in place, then tap Enable.</string>
+    <string name="flashTestButton">Test Flash (3s)</string>
+    <string name="flashTestingToast">Testing rear flash for 3 seconds…</string>
+    <string name="flashEnableButton">Enable</string>
+    <string name="flashTestRequiredHint">Tap "Test Flash (3s)" first to verify your red filter.</string>
+    <string name="parentRearFlashLabel">Rear Flash (Red Filter)</string>
+    <string name="parentRearFlashOn">On</string>
+    <string name="parentRearFlashLevel">Level %1$d / %2$d</string>
+    <string name="parentRearFlashOnOffHint">Brightness steps are not supported on this child device/mode — layer red film over the LED to dim.</string>
+    <string name="parentRearFlashFrontCameraHint">Switch to Back Camera to use Rear Flash.</string>
+    <string name="parentRearFlashHeatHint">Tip: Check rear LED warmth if leaving flash on continuously.</string>
 </resources>

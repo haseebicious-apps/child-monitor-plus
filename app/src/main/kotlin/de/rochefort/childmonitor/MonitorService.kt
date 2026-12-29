@@ -85,6 +85,12 @@ class MonitorService : Service() {
         val lightBrightness: Int = 0,
         val lightTemporary: Boolean = true,
         val lightColor: String = Protocol.LIGHT_COLOR_RED,
+        val flashHardwareAvailable: Boolean = false,
+        val flashAllowed: Boolean = false,
+        val flashLevel: Int = 0,
+        val flashMaxLevel: Int = 1,
+        val flashHardwareMaxLevel: Int = 1,
+        val flashTemporary: Boolean = true,
         val errorMessage: String? = null
     )
 
@@ -111,6 +117,18 @@ class MonitorService : Service() {
     private var childLightColor: String = Protocol.LIGHT_COLOR_RED
     private val lightAutoOffRunnable = Runnable {
         applyChildLight(brightness = 0, temporary = true, durationSec = 30, color = Protocol.LIGHT_COLOR_RED)
+    }
+
+    // Opt-in remote rear flashlight state (OFF by default; requires safety test on child device)
+    @Volatile
+    private var childFlashTemporary: Boolean = true
+    private val flashAutoOffRunnable = Runnable {
+        applyChildFlash(level = 0, temporary = true, durationSec = 30)
+    }
+    private val flashTestOffRunnable = Runnable {
+        cameraStreamer.turnOffRearFlash()
+        broadcastFlashState()
+        emitState()
     }
 
     // Talk-to-Baby speaker state (plays parent's voice on child speaker & suppresses mic echo)
@@ -201,6 +219,7 @@ class MonitorService : Service() {
                     videoWatchers.clear()
                 }
                 broadcastVideoState(camStatus)
+                broadcastFlashState()
                 updateNotification()
                 emitState()
             }
@@ -233,6 +252,10 @@ class MonitorService : Service() {
 
     private fun isCameraAllowed(): Boolean {
         return prefs.remoteCameraEnabled && hasCameraPermission() && cameraStreamer.hasCameraHardware()
+    }
+
+    private fun isFlashAllowed(): Boolean {
+        return prefs.remoteFlashEnabled && cameraStreamer.hasRearFlashHardware()
     }
 
     fun startOrUpdateForeground() {
@@ -277,6 +300,7 @@ class MonitorService : Service() {
         }
         activeClients.clear()
         videoWatchers.clear()
+        cameraStreamer.turnOffRearFlash()
         cameraStreamer.stop()
         stopChildSpeaker(broadcastStop = false)
         releaseScreenWakeLock()
@@ -303,12 +327,43 @@ class MonitorService : Service() {
             lightBrightness = childLightBrightness,
             lightTemporary = childLightTemporary,
             lightColor = childLightColor,
+            flashHardwareAvailable = cameraStreamer.hasRearFlashHardware(),
+            flashAllowed = isFlashAllowed(),
+            flashLevel = cameraStreamer.getCurrentFlashLevel(),
+            flashMaxLevel = cameraStreamer.getCurrentFlashMaxLevel(),
+            flashHardwareMaxLevel = cameraStreamer.getHardwareFlashMaxLevel(),
+            flashTemporary = childFlashTemporary,
             errorMessage = lastError
         )
     }
 
     fun turnOffChildLight() {
         applyChildLight(brightness = 0, temporary = true, durationSec = 30, color = Protocol.LIGHT_COLOR_RED)
+    }
+
+    fun turnOffChildFlash() {
+        applyChildFlash(level = 0, temporary = true, durationSec = 30)
+    }
+
+    /**
+     * Brief 3-second test flash at the lowest supported brightness level so the parent can
+     * verify their red filter film in place on the child phone before enabling remote flash.
+     */
+    fun testRearFlashBrief() {
+        if (!cameraStreamer.hasRearFlashHardware()) return
+        mainHandler.removeCallbacks(flashTestOffRunnable)
+        mainHandler.removeCallbacks(flashAutoOffRunnable)
+        cameraStreamer.setRearFlashLevel(1)
+        emitState()
+        mainHandler.postDelayed(flashTestOffRunnable, 3_000L)
+    }
+
+    fun cancelTestRearFlash() {
+        mainHandler.removeCallbacks(flashTestOffRunnable)
+        if (!isFlashAllowed()) {
+            cameraStreamer.turnOffRearFlash()
+            emitState()
+        }
     }
 
     /**
@@ -326,9 +381,14 @@ class MonitorService : Service() {
             videoWatchers.clear()
             cameraStreamer.stop()
         }
+        if (!isFlashAllowed()) {
+            mainHandler.removeCallbacks(flashAutoOffRunnable)
+            cameraStreamer.turnOffRearFlash()
+        }
         if (serviceRunning.get()) {
             startOrUpdateForeground()
             broadcastVideoState(cameraStreamer.getCurrentStatus())
+            broadcastFlashState()
             udpResponder?.broadcastNow()
             reregisterMdnsService()
         }
@@ -644,7 +704,11 @@ class MonitorService : Service() {
                 hevcSupported = hardwareHevcAvailable,
                 lightBrightness = childLightBrightness,
                 lightTemporary = childLightTemporary,
-                lightColor = childLightColor
+                lightColor = childLightColor,
+                flashAllowed = isFlashAllowed(),
+                flashLevel = cameraStreamer.getCurrentFlashLevel(),
+                flashMaxLevel = cameraStreamer.getCurrentFlashMaxLevel(),
+                flashTemporary = childFlashTemporary
             )
             Protocol.writeFrame(output, Protocol.FRAME_SERVER_HELLO, hello.toJsonBytes())
 
@@ -1030,6 +1094,10 @@ class MonitorService : Service() {
                             handleChildLightControl(incoming.payload)
                         }
 
+                        Protocol.FRAME_CHILD_FLASH_CONTROL -> {
+                            handleChildFlashControl(incoming.payload)
+                        }
+
                         Protocol.FRAME_CHILD_SPEAK_STATE -> {
                             handleChildSpeakState(clientId, deviceName, incoming.payload)
                         }
@@ -1199,6 +1267,56 @@ class MonitorService : Service() {
             client.enqueueControl(stateFrame)
         }
         emitState()
+    }
+
+    // --- Opt-In Remote Child Rear Flashlight ---
+
+    private fun handleChildFlashControl(payload: ByteArray) {
+        try {
+            val msg = Protocol.decodeChildFlashControl(payload)
+            if (!isFlashAllowed()) {
+                broadcastFlashState()
+                return
+            }
+            applyChildFlash(msg.level, msg.temporary, msg.durationSec)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to handle child flash control", e)
+        }
+    }
+
+    private fun applyChildFlash(level: Int, temporary: Boolean, durationSec: Int) {
+        mainHandler.removeCallbacks(flashAutoOffRunnable)
+        mainHandler.removeCallbacks(flashTestOffRunnable)
+        childFlashTemporary = temporary
+
+        val applied = if (level > 0 && isFlashAllowed()) {
+            cameraStreamer.setRearFlashLevel(level)
+        } else {
+            cameraStreamer.turnOffRearFlash()
+            0
+        }
+
+        if (applied > 0 && temporary) {
+            mainHandler.postDelayed(flashAutoOffRunnable, durationSec * 1000L)
+        }
+
+        broadcastFlashState()
+        emitState()
+    }
+
+    private fun broadcastFlashState() {
+        val stateFrame = Protocol.Frame(
+            Protocol.FRAME_CHILD_FLASH_STATE,
+            Protocol.encodeChildFlashState(
+                allowed = isFlashAllowed(),
+                level = cameraStreamer.getCurrentFlashLevel(),
+                maxLevel = cameraStreamer.getCurrentFlashMaxLevel(),
+                temporary = childFlashTemporary
+            )
+        )
+        for (client in activeClients.values) {
+            client.enqueueControl(stateFrame)
+        }
     }
 
     @SuppressLint("WakelockTimeout")

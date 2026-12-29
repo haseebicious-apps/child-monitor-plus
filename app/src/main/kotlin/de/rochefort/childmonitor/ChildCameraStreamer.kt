@@ -138,6 +138,18 @@ class ChildCameraStreamer(
     @Volatile
     private var latestConfigPayload: ByteArray? = null
 
+    // Rear flashlight state (hardware torch when camera closed; CaptureRequest.FLASH_MODE_TORCH when rear camera live)
+    private val rearFlashCameraId: String?
+    private val rearFlashHwMaxLevel: Int
+    @Volatile
+    private var currentFlashLevel: Int = 0
+
+    init {
+        val (flashId, hwMax) = queryRearFlashHardware()
+        rearFlashCameraId = flashId
+        rearFlashHwMaxLevel = hwMax
+    }
+
     // Auto-adaptive Wi-Fi quality metrics
     private var consecutiveSlowCount = 0
     private var consecutiveFastCount = 0
@@ -172,6 +184,101 @@ class ChildCameraStreamer(
     fun hasCameraPermission(): Boolean {
         return ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasRearFlashHardware(): Boolean = rearFlashCameraId != null
+
+    fun getHardwareFlashMaxLevel(): Int = rearFlashHwMaxLevel
+
+    fun getCurrentFlashLevel(): Int = currentFlashLevel
+
+    fun getCurrentFlashMaxLevel(): Int {
+        if (rearFlashCameraId == null) return 1
+        return if (running.get()) {
+            if (currentFacing == Protocol.CAMERA_BACK && liveFlashStrengthKey != null && rearFlashHwMaxLevel > 1) {
+                rearFlashHwMaxLevel
+            } else {
+                1
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && rearFlashHwMaxLevel > 1) {
+                rearFlashHwMaxLevel
+            } else {
+                1
+            }
+        }
+    }
+
+    fun setRearFlashLevel(requestedLevel: Int): Int {
+        synchronized(lock) {
+            val flashId = rearFlashCameraId ?: return 0
+            val maxLvl = getCurrentFlashMaxLevel()
+            val clamped = requestedLevel.coerceIn(0, maxLvl)
+
+            if (running.get()) {
+                if (currentFacing != Protocol.CAMERA_BACK) {
+                    currentFlashLevel = 0
+                    return 0
+                }
+                currentFlashLevel = clamped
+                applyLiveCaptureSettingsLocked()
+                return currentFlashLevel
+            } else {
+                currentFlashLevel = clamped
+                applyExternalTorchLocked(flashId, clamped)
+                return currentFlashLevel
+            }
+        }
+    }
+
+    fun turnOffRearFlash() {
+        synchronized(lock) {
+            currentFlashLevel = 0
+            if (running.get()) {
+                applyLiveCaptureSettingsLocked()
+            } else {
+                rearFlashCameraId?.let { applyExternalTorchLocked(it, 0) }
+            }
+        }
+    }
+
+    private fun applyExternalTorchLocked(cameraId: String, level: Int) {
+        try {
+            if (level <= 0) {
+                cameraManager.setTorchMode(cameraId, false)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && rearFlashHwMaxLevel > 1) {
+                cameraManager.turnOnTorchWithStrengthLevel(
+                    cameraId,
+                    level.coerceIn(1, rearFlashHwMaxLevel)
+                )
+            } else {
+                cameraManager.setTorchMode(cameraId, true)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Torch control warning (level=$level): ${e.message}")
+            if (level > 0) currentFlashLevel = 0
+        }
+    }
+
+    private fun queryRearFlashHardware(): Pair<String?, Int> {
+        return try {
+            for (id in cameraManager.cameraIdList) {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val lens = chars.get(CameraCharacteristics.LENS_FACING)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                if (lens == CameraCharacteristics.LENS_FACING_BACK && hasFlash) {
+                    val maxLvl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        (chars.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1).coerceAtLeast(1)
+                    } else {
+                        1
+                    }
+                    return id to maxLvl
+                }
+            }
+            null to 1
+        } catch (_: Exception) {
+            null to 1
+        }
     }
 
     fun getCurrentStatus(error: String? = null): CameraStatus {
@@ -287,6 +394,10 @@ class ChildCameraStreamer(
             running.set(false)
             latestConfigPayload = null
             closeResourcesLocked()
+            // If rear flash was explicitly left on (e.g. Keep On / remaining 30s timer), hand it cleanly back to Torch mode
+            if (currentFlashLevel > 0) {
+                rearFlashCameraId?.let { applyExternalTorchLocked(it, currentFlashLevel) }
+            }
         }
         onStateChanged(getCurrentStatus())
     }
@@ -306,6 +417,13 @@ class ChildCameraStreamer(
 
         currentFacing = selection.resolvedFacing
         isFrontCamera = selection.resolvedFacing == Protocol.CAMERA_FRONT
+        if (isFrontCamera && currentFlashLevel > 0) {
+            currentFlashLevel = 0
+            rearFlashCameraId?.let { applyExternalTorchLocked(it, 0) }
+        } else if (!isFrontCamera && currentFlashLevel > 0) {
+            val liveMax = if (liveFlashStrengthKey != null && rearFlashHwMaxLevel > 1) rearFlashHwMaxLevel else 1
+            currentFlashLevel = currentFlashLevel.coerceIn(1, liveMax)
+        }
         sensorOrientation = selection.sensorOrientation
         lowLightFpsRange = selection.lowLightFpsRange
         exposureMin = selection.exposureMin
@@ -629,6 +747,15 @@ class ChildCameraStreamer(
                         exposureCurrent.coerceIn(exposureMin, exposureMax)
                     )
                 }
+                if (currentFacing == Protocol.CAMERA_BACK && currentFlashLevel > 0) {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                    val strengthKey = liveFlashStrengthKey
+                    if (strengthKey != null && rearFlashHwMaxLevel > 1) {
+                        set(strengthKey, currentFlashLevel.coerceIn(1, rearFlashHwMaxLevel))
+                    }
+                } else {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
             }
             session.setRepeatingRequest(req.build(), null, handler)
         } catch (e: Exception) {
@@ -859,5 +986,14 @@ class ChildCameraStreamer(
         private const val SLOW_FRAME_MS = 180L
         private const val FAST_FRAME_MS = 40L
         private const val ADAPT_COOLDOWN_MS = 4_000L
+
+        @Suppress("UNCHECKED_CAST")
+        private val liveFlashStrengthKey: CaptureRequest.Key<Int>? by lazy {
+            try {
+                CaptureRequest::class.java.getField("FLASH_STRENGTH_LEVEL").get(null) as? CaptureRequest.Key<Int>
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

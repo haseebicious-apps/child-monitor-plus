@@ -1,0 +1,4 @@
+- Added opt-in Advanced Remote Rear Flash for tripod + red-filter rear camera setups: completely hidden on parent devices unless explicitly enabled AND verified with a built-in 3-second test flash on the child device first
+- Includes a safety disclaimer and red-filter setup guide before enabling, 30-second auto-off by default (plus Keep On with heat reminder), seamless handoff between torch mode and live rear camera streaming, and automatic turn-off when flipping to the front camera
+- Supports multi-level flash brightness slider natively where Android/hardware supports it (Android 13+ torch mode and Android 16+ live capture), falling back cleanly to On/Off on Android 8-12 without requiring Shizuku or extra permissions
+- Wire-compatible with v2.6.0 and v2.7.0

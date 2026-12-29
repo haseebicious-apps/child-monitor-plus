@@ -75,9 +75,14 @@ class MonitorActivity : AppCompatActivity() {
     private lateinit var batteryHintContainer: View
     private lateinit var remoteCameraSwitch: MaterialSwitch
     private lateinit var cameraStatusText: TextView
+    private lateinit var remoteFlashCard: View
+    private lateinit var remoteFlashSwitch: MaterialSwitch
+    private lateinit var flashStatusText: TextView
+    private lateinit var turnOffFlashNowButton: Button
     private lateinit var childLightOverlay: View
     private lateinit var childLightOverlayText: TextView
     private var updatingCameraSwitch = false
+    private var updatingFlashSwitch = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -125,11 +130,35 @@ class MonitorActivity : AppCompatActivity() {
         batteryHintContainer = findViewById(R.id.batteryHintContainer)
         remoteCameraSwitch = findViewById(R.id.remoteCameraSwitch)
         cameraStatusText = findViewById(R.id.cameraStatusText)
+        remoteFlashCard = findViewById(R.id.remoteFlashCard)
+        remoteFlashSwitch = findViewById(R.id.remoteFlashSwitch)
+        flashStatusText = findViewById(R.id.flashStatusText)
+        turnOffFlashNowButton = findViewById(R.id.turnOffFlashNowButton)
         childLightOverlay = findViewById(R.id.childLightOverlay)
         childLightOverlayText = findViewById(R.id.childLightOverlayText)
 
         childLightOverlay.setOnClickListener {
             monitorService?.turnOffChildLight()
+        }
+
+        turnOffFlashNowButton.setOnClickListener {
+            monitorService?.turnOffChildFlash()
+        }
+
+        remoteFlashSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingFlashSwitch) return@setOnCheckedChangeListener
+            if (isChecked) {
+                // Keep OFF until user reads safety guide AND runs the 3-second red-filter test!
+                updatingFlashSwitch = true
+                remoteFlashSwitch.isChecked = false
+                updatingFlashSwitch = false
+                showRearFlashSafetyTestDialog()
+            } else {
+                prefs.remoteFlashEnabled = false
+                monitorService?.turnOffChildFlash()
+                monitorService?.onSettingsChanged()
+                updateFlashUi(monitorService?.getCurrentState())
+            }
         }
 
         remoteCameraSwitch.setOnCheckedChangeListener { _, isChecked ->
@@ -288,6 +317,7 @@ class MonitorActivity : AppCompatActivity() {
 
         updatePinUi()
         updateCameraUi(state)
+        updateFlashUi(state)
         applyNightLightUi(state.lightBrightness, state.lightColor)
         renderTrustedParents(state.trustedParents)
 
@@ -355,6 +385,92 @@ class MonitorActivity : AppCompatActivity() {
                 cameraStatusText.setTextColor(ContextCompat.getColor(this, R.color.accent_primary))
             }
         }
+    }
+
+    private fun updateFlashUi(state: MonitorService.MonitorState?) {
+        if (state == null || !state.flashHardwareAvailable) {
+            remoteFlashCard.visibility = View.GONE
+            return
+        }
+        remoteFlashCard.visibility = View.VISIBLE
+        val enabled = prefs.remoteFlashEnabled
+        updatingFlashSwitch = true
+        remoteFlashSwitch.isChecked = enabled
+        updatingFlashSwitch = false
+
+        val capsText = if (state.flashHardwareMaxLevel > 1) {
+            getString(R.string.flashCapabilitiesLevels, state.flashHardwareMaxLevel)
+        } else {
+            getString(R.string.flashCapabilitiesOnOff)
+        }
+
+        when {
+            !enabled -> {
+                flashStatusText.setText(R.string.flashDisabledStatus)
+                flashStatusText.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                turnOffFlashNowButton.visibility = View.GONE
+            }
+
+            state.flashLevel > 0 -> {
+                val levelDesc = if (state.flashMaxLevel > 1) {
+                    getString(R.string.parentRearFlashLevel, state.flashLevel, state.flashMaxLevel)
+                } else {
+                    getString(R.string.parentRearFlashOn)
+                }
+                flashStatusText.text = getString(R.string.flashActiveStatus, levelDesc)
+                flashStatusText.setTextColor(ContextCompat.getColor(this, R.color.status_warn))
+                turnOffFlashNowButton.visibility = View.VISIBLE
+            }
+
+            else -> {
+                flashStatusText.text = getString(R.string.flashStandbyStatus, capsText)
+                flashStatusText.setTextColor(ContextCompat.getColor(this, R.color.accent_primary))
+                turnOffFlashNowButton.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun showRearFlashSafetyTestDialog() {
+        var hasTested = false
+        val dialog = MaterialAlertDialogBuilder(this, R.style.Theme_ChildMonitor_Dialog)
+            .setTitle(R.string.flashSetupDialogTitle)
+            .setMessage(R.string.flashSetupDialogMessage)
+            .setNeutralButton(R.string.flashTestButton, null)
+            .setPositiveButton(R.string.flashEnableButton, null)
+            .setNegativeButton(R.string.cancel) { _, _ ->
+                monitorService?.cancelTestRearFlash()
+            }
+            .create()
+
+        dialog.setOnCancelListener {
+            monitorService?.cancelTestRearFlash()
+        }
+
+        dialog.setOnShowListener {
+            val enableBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val testBtn = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            enableBtn.alpha = 0.45f
+
+            testBtn.setOnClickListener {
+                hasTested = true
+                enableBtn.alpha = 1.0f
+                monitorService?.testRearFlashBrief()
+                Toast.makeText(this, R.string.flashTestingToast, Toast.LENGTH_SHORT).show()
+            }
+
+            enableBtn.setOnClickListener {
+                if (!hasTested) {
+                    Toast.makeText(this, R.string.flashTestRequiredHint, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                monitorService?.cancelTestRearFlash()
+                prefs.remoteFlashEnabled = true
+                monitorService?.onSettingsChanged()
+                updateFlashUi(monitorService?.getCurrentState())
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
     }
 
     private fun updatePinUi() {
