@@ -557,6 +557,15 @@ class ListenService : Service() {
             latestH264Config?.let { cfg ->
                 h264Decoder.feedPacket(cfg)
             }
+            // Request an immediate keyframe when a fresh Surface attaches (e.g. after rotating portrait <-> landscape)
+            if (wantVideo.get() && currentState.status == Status.LISTENING) {
+                enqueueControlOutbound(
+                    Protocol.Frame(
+                        Protocol.FRAME_VIDEO_CONTROL,
+                        Protocol.encodeVideoControl(true, desiredCameraFacing, desiredVideoQuality, desiredExposure)
+                    )
+                )
+            }
         }
     }
 

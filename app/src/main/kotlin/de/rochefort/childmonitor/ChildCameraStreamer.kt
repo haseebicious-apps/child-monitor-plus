@@ -24,6 +24,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -43,6 +45,8 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.util.Size
+import android.view.Display
+import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executor
@@ -118,7 +122,10 @@ class ChildCameraStreamer(
     @Volatile
     private var sensorOrientation: Int = 90
     @Volatile
+    private var deviceCwOrientation: Int = 0
+    @Volatile
     private var isFrontCamera: Boolean = false
+    private var orientationListener: OrientationEventListener? = null
     @Volatile
     private var lowLightFpsRange: Range<Int>? = null
     @Volatile
@@ -148,6 +155,70 @@ class ChildCameraStreamer(
         val (flashId, hwMax) = queryRearFlashHardware()
         rearFlashCameraId = flashId
         rearFlashHwMaxLevel = hwMax
+        deviceCwOrientation = readInitialDisplayCwOrientation()
+    }
+
+    private fun readInitialDisplayCwOrientation(): Int {
+        return try {
+            val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val rot = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            // Display.ROTATION_* is counter-clockwise; convert to clockwise matching OrientationEventListener
+            when (rot) {
+                Surface.ROTATION_90 -> 270
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 90
+                else -> 0
+            }
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    private fun computeUprightRotation(): Int {
+        // Both SENSOR_ORIENTATION and OrientationEventListener use the device's natural orientation as 0 deg,
+        // so this handles BOTH portrait-natural phones AND landscape-natural tablets automatically!
+        return if (isFrontCamera) {
+            (sensorOrientation - deviceCwOrientation + 360) % 360
+        } else {
+            (sensorOrientation + deviceCwOrientation) % 360
+        }
+    }
+
+    private fun startOrientationTrackingLocked() {
+        stopOrientationTrackingLocked()
+        deviceCwOrientation = readInitialDisplayCwOrientation()
+        try {
+            val listener = object : OrientationEventListener(appContext, SensorManager.SENSOR_DELAY_NORMAL) {
+                override fun onOrientationChanged(orientation: Int) {
+                    if (orientation == ORIENTATION_UNKNOWN) return
+                    val snapped = when {
+                        orientation >= 335 || orientation < 25 -> 0
+                        orientation in 65..115 -> 90
+                        orientation in 155..205 -> 180
+                        orientation in 245..295 -> 270
+                        else -> return // Deadband hysteresis near 45 deg diagonals
+                    }
+                    if (snapped != deviceCwOrientation) {
+                        deviceCwOrientation = snapped
+                        Log.i(TAG, "Child orientation changed -> cw=${snapped}deg, uprightRot=${computeUprightRotation()}deg")
+                    }
+                }
+            }
+            if (listener.canDetectOrientation()) {
+                listener.enable()
+                orientationListener = listener
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "OrientationEventListener unavailable: ${e.message}")
+        }
+    }
+
+    private fun stopOrientationTrackingLocked() {
+        try {
+            orientationListener?.disable()
+        } catch (_: Exception) {
+        }
+        orientationListener = null
     }
 
     // Auto-adaptive Wi-Fi quality metrics
@@ -466,6 +537,7 @@ class ChildCameraStreamer(
         }
 
         running.set(true)
+        startOrientationTrackingLocked()
         onStateChanged(getCurrentStatus())
 
         Log.i(
@@ -642,13 +714,14 @@ class ChildCameraStreamer(
                             SystemClock.elapsedRealtimeNanos() / 1000L
                         }
 
+                        val uprightRot = computeUprightRotation()
                         if (isConfig) {
                             latestConfigPayload = Protocol.encodeH264Packet(
                                 isConfig = true,
                                 isKeyFrame = false,
                                 isFront = isFrontCamera,
                                 isHevc = isHevc,
-                                rotationDegrees = sensorOrientation,
+                                rotationDegrees = uprightRot,
                                 width = width,
                                 height = height,
                                 presentationTimeUs = 0L,
@@ -661,7 +734,7 @@ class ChildCameraStreamer(
                             isKey,
                             isFrontCamera,
                             isHevc,
-                            sensorOrientation,
+                            uprightRot,
                             width,
                             height,
                             ptsUs,
@@ -764,6 +837,7 @@ class ChildCameraStreamer(
     }
 
     private fun closeResourcesLocked() {
+        stopOrientationTrackingLocked()
         try { captureSession?.stopRepeating() } catch (_: Exception) {}
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null

@@ -256,4 +256,6 @@
     <string name="parentRearFlashOnOffHint">Brightness steps are not supported on this child device/mode — layer red film over the LED to dim.</string>
     <string name="parentRearFlashFrontCameraHint">Switch to Back Camera to use Rear Flash.</string>
     <string name="parentRearFlashHeatHint">Tip: Check rear LED warmth if leaving flash on continuously.</string>
+    <string name="rotateVideo">Rotate 90°</string>
+    <string name="rotateSymbol">↻</string>
 </resources>

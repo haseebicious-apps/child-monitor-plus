@@ -1,0 +1,5 @@
+- Added dedicated Landscape layout on the parent device: camera stays large and prominent in the main stage while all controls and options remain permanently visible in a scrollable right-hand sidebar
+- Keeps the parent device screen awake automatically whenever remote camera viewing is turned on (and releases wake lock when camera is turned off)
+- Automatic child orientation tracking (OrientationEventListener + DisplayManager): properly detects both portrait-natural phones and landscape-natural tablets in every physical orientation so video always renders right-side up automatically, plus a quick 90-degree Rotate button for flat-shelf mounting
+- Instant keyframe resume when rotating between portrait and landscape without dropping audio or active recordings
+- Wire-compatible with v2.6.0, v2.7.0, and v2.8.0

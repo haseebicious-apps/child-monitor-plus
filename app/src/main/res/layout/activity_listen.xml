@@ -343,16 +343,21 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <!-- Collapsible Quality, Dark-Room Exposure & Child Screen Light Panel -->
-    <LinearLayout
+    <!-- Collapsible Quality, Dark-Room Exposure, Child Light, Rear Flash & Auto-Boost Panel -->
+    <ScrollView
         android:id="@+id/videoSettingsPanel"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="195dp"
         android:layout_marginTop="8dp"
         android:background="@drawable/bg_card"
-        android:orientation="vertical"
-        android:padding="12dp"
+        android:fadeScrollbars="false"
         android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp">
 
         <!-- Video Quality Row -->
         <LinearLayout
@@ -746,9 +751,10 @@
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>
-    </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
 
-    <!-- Full-Aspect GPU Hardware H.264 Pinch-to-Zoom Remote Camera Preview -->
+    <!-- Full-Aspect GPU Hardware H.264/HEVC Pinch-to-Zoom Remote Camera Preview -->
     <FrameLayout
         android:id="@+id/remoteVideoContainer"
         android:layout_width="match_parent"
@@ -756,6 +762,7 @@
         android:layout_marginTop="8dp"
         android:layout_weight="1"
         android:background="@drawable/bg_card"
+        android:minHeight="180dp"
         android:padding="4dp"
         android:visibility="gone">
 
@@ -788,6 +795,26 @@
             android:textColor="#FFFFFF"
             android:textSize="11sp"
             android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/rotateVideoButton"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="6dp"
+            android:background="@drawable/bg_video_badge"
+            android:contentDescription="@string/rotateVideo"
+            android:insetBottom="0dp"
+            android:insetLeft="0dp"
+            android:insetRight="0dp"
+            android:insetTop="0dp"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:padding="0dp"
+            android:text="@string/rotateSymbol"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp" />
 
         <TextView
             android:id="@+id/zoomHintText"

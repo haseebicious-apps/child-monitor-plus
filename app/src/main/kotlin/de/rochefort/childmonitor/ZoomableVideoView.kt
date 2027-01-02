@@ -45,6 +45,7 @@ class ZoomableVideoView @JvmOverloads constructor(
     private var videoW = 0
     private var videoH = 0
     private var videoRotation = 0
+    private var manualRotationOffset = 0
     private var videoIsFront = false
 
     private var userScale = 1f
@@ -121,6 +122,22 @@ class ZoomableVideoView @JvmOverloads constructor(
         applyTransform()
     }
 
+    fun rotateClockwise90(): Int {
+        manualRotationOffset = (manualRotationOffset + 90) % 360
+        applyTransform()
+        return manualRotationOffset
+    }
+
+    fun setManualRotationOffset(degrees: Int) {
+        val norm = ((degrees % 360) + 360) % 360
+        if (norm != manualRotationOffset) {
+            manualRotationOffset = norm
+            applyTransform()
+        }
+    }
+
+    fun getManualRotationOffset(): Int = manualRotationOffset
+
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
         releaseSurface()
         val s = Surface(surface)
@@ -185,7 +202,8 @@ class ZoomableVideoView @JvmOverloads constructor(
         val vh = height.toFloat()
         if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
 
-        val rotated90 = (videoRotation == 90 || videoRotation == 270)
+        val effectiveRotation = (videoRotation + manualRotationOffset) % 360
+        val rotated90 = (effectiveRotation == 90 || effectiveRotation == 270)
         val effW = if (rotated90) videoH.toFloat() else videoW.toFloat()
         val effH = if (rotated90) videoW.toFloat() else videoH.toFloat()
 
@@ -207,8 +225,8 @@ class ZoomableVideoView @JvmOverloads constructor(
 
         transformMatrix.reset()
         transformMatrix.setScale(sx, sy, cx, cy)
-        if (videoRotation != 0) {
-            transformMatrix.postRotate(videoRotation.toFloat(), cx, cy)
+        if (effectiveRotation != 0) {
+            transformMatrix.postRotate(effectiveRotation.toFloat(), cx, cy)
         }
         if (videoIsFront) {
             transformMatrix.postScale(-1f, 1f, cx, cy)

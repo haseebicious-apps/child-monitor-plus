@@ -26,6 +26,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
@@ -37,6 +38,7 @@ import android.util.Log
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -121,6 +123,7 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var remoteVideoView: ZoomableVideoView
     private lateinit var waitingForVideoText: View
     private lateinit var videoResolutionBadge: TextView
+    private lateinit var rotateVideoButton: Button
     private lateinit var zoomHintText: View
     private lateinit var volumeView: VolumeView
     private lateinit var talkToBabyUnlockButton: Button
@@ -132,6 +135,7 @@ class ListenActivity : AppCompatActivity() {
     private lateinit var reconnectButton: Button
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var isLandscapeLayout: Boolean = false
     private var lastVideoVisible: Boolean = false
     private var videoSettingsExpanded: Boolean = false
     private var talkToBabyArmed: Boolean = false
@@ -177,6 +181,13 @@ class ListenActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
+        isLandscapeLayout = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        // In landscape, keep the right-side options panel permanently visible by default!
+        videoSettingsExpanded = if (isLandscapeLayout) {
+            true
+        } else {
+            savedInstanceState?.getBoolean(STATE_CONTROLS_EXPANDED, false) ?: false
+        }
         setContentView(R.layout.activity_listen)
 
         connectedTo = findViewById(R.id.connectedTo)
@@ -236,7 +247,15 @@ class ListenActivity : AppCompatActivity() {
         remoteVideoView = findViewById(R.id.remoteVideoView)
         waitingForVideoText = findViewById(R.id.waitingForVideoText)
         videoResolutionBadge = findViewById(R.id.videoResolutionBadge)
+        rotateVideoButton = findViewById(R.id.rotateVideoButton)
         zoomHintText = findViewById(R.id.zoomHintText)
+
+        savedInstanceState?.getInt(STATE_MANUAL_ROTATION, 0)?.let { savedRot ->
+            remoteVideoView.setManualRotationOffset(savedRot)
+        }
+        rotateVideoButton.setOnClickListener {
+            remoteVideoView.rotateClockwise90()
+        }
         volumeView = findViewById(R.id.volume)
         talkToBabyUnlockButton = findViewById(R.id.talkToBabyUnlockButton)
         talkToBabyArmedCard = findViewById(R.id.talkToBabyArmedCard)
@@ -344,6 +363,7 @@ class ListenActivity : AppCompatActivity() {
 
         cameraFlipButton.setOnClickListener {
             remoteVideoView.resetZoom()
+            remoteVideoView.setManualRotationOffset(0)
             listenService?.flipRemoteCamera()
         }
 
@@ -496,14 +516,22 @@ class ListenActivity : AppCompatActivity() {
             }
         })
 
-        startAndBindService(intent)
+        startAndBindService(if (savedInstanceState == null) intent else null)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_CONTROLS_EXPANDED, videoSettingsExpanded)
+        outState.putInt(STATE_MANUAL_ROTATION, remoteVideoView.getManualRotationOffset())
     }
 
     override fun onPause() {
         // Never leave Push-to-Talk or Talk-to-Baby mic stuck on if user switches apps mid-press
-        listenService?.stopPtt()
-        listenService?.stopSpeakToChild()
-        lockTalkToBaby()
+        if (!isChangingConfigurations) {
+            listenService?.stopPtt()
+            listenService?.stopSpeakToChild()
+            lockTalkToBaby()
+        }
         super.onPause()
     }
 
@@ -518,9 +546,12 @@ class ListenActivity : AppCompatActivity() {
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
         dismissPinDialog()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         listenService?.attachVideoSurface(null)
-        listenService?.stopPtt()
-        listenService?.stopSpeakToChild()
+        if (!isChangingConfigurations) {
+            listenService?.stopPtt()
+            listenService?.stopSpeakToChild()
+        }
         listenService?.onStateChanged = null
         listenService?.onVolumeUpdate = null
         listenService?.onVideoFrameRendered = null
@@ -1159,6 +1190,7 @@ class ListenActivity : AppCompatActivity() {
         lastVideoVisible = visible
         val lp = volumeView.layoutParams as LinearLayout.LayoutParams
         if (visible) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             remoteVideoContainer.visibility = View.VISIBLE
             waitingForVideoText.visibility = View.VISIBLE
             hasShownZoomHintThisSession = false
@@ -1166,9 +1198,11 @@ class ListenActivity : AppCompatActivity() {
             remoteVideoView.currentSurface()?.let { surface ->
                 listenService?.attachVideoSurface(surface)
             }
-            lp.height = (64 * resources.displayMetrics.density).toInt()
+            val barDp = if (isLandscapeLayout) 40 else 60
+            lp.height = (barDp * resources.displayMetrics.density).toInt()
             lp.weight = 0f
         } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             uiHandler.removeCallbacks(hideZoomHintRunnable)
             remoteVideoContainer.visibility = View.GONE
             zoomHintText.visibility = View.GONE
@@ -1401,5 +1435,7 @@ class ListenActivity : AppCompatActivity() {
         private const val TALK_TO_BABY_AUTO_LOCK_MS = 10_000L
         private const val TALK_TO_BABY_REARM_LOCK_MS = 8_000L
         private const val ZOOM_HINT_DURATION_MS = 4_500L
+        private const val STATE_CONTROLS_EXPANDED = "controls_expanded"
+        private const val STATE_MANUAL_ROTATION = "manual_rotation_offset"
     }
 }
